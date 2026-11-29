@@ -271,6 +271,20 @@ class HotTest(unittest.TestCase):
         self.assertEqual(self.call("PreModelSwitch", to_model="deepseek-flash"), {})
         self.assertEqual(self.read_state()["agents"], [])
 
+    def test_finished_meta_outranks_a_later_running_receipt(self):
+        transcript = self.directory / "late.jsonl"
+        csw.atomic_write(transcript, json.dumps({
+            "type": "user", "isSidechain": False, "timestamp": "2099-01-01T00:00:00.000Z",
+            "message": {"role": "user", "content": "x"},
+            "toolUseResult": {"task": {"task_id": "worker", "status": "running"}, "retrieval_status": "not_ready"},
+        }) + "\n")
+        self.call("SessionStart", session_id="test-session", transcript_path=str(transcript))
+        self.call("SubagentStart", agent_id="worker")
+        meta = self.directory / "late" / "subagents" / "agent-worker.meta.json"
+        meta.parent.mkdir(parents=True)
+        csw.write_json(meta, {"finished": True})
+        self.assertEqual(self.call("PreModelSwitch", to_model="deepseek-flash"), {})
+
     def test_project_overrides_and_reload_races_block_requests(self):
         env = self.environment()
         for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "CSW_HOT_REVISION"):

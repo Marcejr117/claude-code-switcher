@@ -279,7 +279,8 @@ def _clear_finished_agents(state):
         return False
     # An agent started by another agent reports to its parent, never to this transcript.
     # Claude marks every finished agent in its subagents/<id>.meta.json.
-    for agent in pending - latest.keys():
+    # A later "still running" receipt (a queued message, a background tool call) does not outlive it.
+    for agent in pending - {a for a, (status, _) in latest.items() if status in ("completed", "failed", "killed")}:
         meta = Path(filename[:-len(".jsonl")]) / "subagents" / f"agent-{agent}.meta.json"
         try:
             if json.loads(meta.read_text(encoding="utf-8")).get("finished") is True:
