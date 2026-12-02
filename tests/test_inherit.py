@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 
 import test_csw
 
@@ -26,6 +27,12 @@ class InheritanceTest(unittest.TestCase):
         csw.write_json(csw.LIVE, {"env": {}})
         self.assertEqual(shared.inherit_tool(csw, {"tool_name": "Agent", "tool_input": {
             "prompt": "fixture", "model": "haiku", "effort": "low"}}), {})
+
+    def test_the_session_route_outranks_settings_json(self):
+        csw.write_json(csw.LIVE, {"env": {}})  # Claude selected globally, but this is a csw run codex session
+        payload = {"tool_name": "Agent", "tool_input": {"prompt": "fixture", "model": "haiku"}}
+        with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18766"}):
+            self.assertEqual(shared.inherit_tool(csw, payload)["hookSpecificOutput"]["updatedInput"], {"prompt": "fixture"})
 
     def test_install_is_idempotent_and_keeps_permission_flow(self):
         settings = {"env": {}, "hooks": {}}

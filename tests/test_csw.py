@@ -483,6 +483,7 @@ class ProfilesTest(unittest.TestCase):
             self.assertEqual(data["env"]["ANTHROPIC_API_KEY"], "")
             self.assertEqual(data["env"]["ANTHROPIC_BASE_URL"], "https://api.anthropic.com")
             self.assertNotIn("hooks", data)
+            self.assertEqual(data["env"]["CSW_SHARED_DISABLED"], "1")  # also for sessions it opens in the background
             self.assertEqual(command[command.index("--setting-sources") + 1], "user,project,local")
             return 0
         with patch.object(csw, "run_child", side_effect=launch):

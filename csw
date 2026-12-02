@@ -1359,6 +1359,9 @@ def run_claude(args):
         overlay = launch_overlay(target, current)
         overlay.update({key: value for key, value in extra_settings.items() if key != "env"})
         overlay["env"].update(extra_settings.get("env", {}))
+        # Settings env reaches the hooks of background sessions opened from this one too;
+        # the process env does not, and the shared hook would compare them with settings.json.
+        overlay["env"]["CSW_SHARED_DISABLED"] = "1"
         write_json(snapshot, overlay)
         # User scope owns MCP servers, skills and agents. Keep it enabled and
         # override only the provider, so hooks and permission lists load once.

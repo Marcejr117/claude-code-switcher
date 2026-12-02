@@ -249,8 +249,11 @@ def inherit_tool(api, payload):
         return {}
     # Native Claude (subscription or api.anthropic.com) knows every model alias and effort level: leave the
     # agent's own model/effort alone. Only other providers need agents to inherit the live session model.
+    # The session's own route first: a csw run session (or one it opened) differs from settings.json.
     try:
-        if api.provider(api.read_json(api.LIVE)) == "Claude sub":
+        url = os.environ.get("ANTHROPIC_BASE_URL")
+        route = {"env": {"ANTHROPIC_BASE_URL": url}} if url else api.read_json(api.LIVE)
+        if api.provider(route) == "Claude sub":
             return {}
     except Exception:
         pass
