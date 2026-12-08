@@ -54,7 +54,10 @@ try {
         $asset = "claude-code-proxy-windows-$arch.zip"
         $base = 'https://github.com/raine/claude-code-proxy/releases/latest/download'
         Invoke-WebRequest "$base/$asset" -OutFile (Join-Path $temp $asset) -UseBasicParsing
-        $expected = ((Invoke-WebRequest "$base/claude-code-proxy-windows-$arch.sha256" -UseBasicParsing).Content -split '\s+')[0]
+        # Served as application/octet-stream: read it as a file, .Content would be bytes.
+        $sums = Join-Path $temp 'proxy.sha256'
+        Invoke-WebRequest "$base/claude-code-proxy-windows-$arch.sha256" -OutFile $sums -UseBasicParsing
+        $expected = ((Get-Content $sums -Raw).Trim() -split '\s+')[0]
         $actual = (Get-FileHash (Join-Path $temp $asset) -Algorithm SHA256).Hash
         if ($actual -ne $expected) { throw "El hash de $asset no coincide con el publicado; no se instala el proxy" }
         Expand-Archive (Join-Path $temp $asset) (Join-Path $temp 'proxy') -Force
