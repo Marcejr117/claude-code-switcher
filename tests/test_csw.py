@@ -31,6 +31,12 @@ class ProfilesTest(unittest.TestCase):
             p = patch.object(csw, name, value)
             p.start()
             self.addCleanup(p.stop)
+        # A developer running the tests from a csw run session must not switch the hooks off.
+        clean = patch.dict(os.environ)
+        clean.start()
+        self.addCleanup(clean.stop)
+        for key in ("CSW_SHARED_DISABLED", "CSW_HOT_ID", "CSW_HOT_REVISION"):
+            os.environ.pop(key, None)
         # Service assertions describe the systemd calls; Windows has its own test below.
         p = patch.object(csw.portable_module(), "WINDOWS", False)
         p.start()
@@ -144,14 +150,32 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(external[-2:], ["-p", "hello"])
         self.assertFalse(any(a.startswith("--mcp-config") for a in call.call_args.args[0]))
 
+    def test_chrome_server_skips_site_prompts_only_in_bypass(self):
+        bypass = {"permissions": {"defaultMode": "bypassPermissions"}}
+        self.assertTrue(csw.starts_in_bypass(bypass))
+        self.assertFalse(csw.starts_in_bypass(bypass, ["--permission-mode", "default"]))
+        self.assertFalse(csw.starts_in_bypass(bypass, ["--permission-mode=plan"]))
+        self.assertTrue(csw.starts_in_bypass({}, ["--dangerously-skip-permissions"]))
+        self.assertFalse(csw.starts_in_bypass({}))
+        self.assertNotIn("env", csw.chrome_server())
+        live = csw.read_json(csw.LIVE)
+        csw.write_json(csw.LIVE, {**live, **bypass})
+        with patch.object(csw, "run_child", return_value=0) as call:
+            csw.run_claude(["deepseek", "--", "-p", "hello"])
+        config = next(a for a in call.call_args.args[0] if a.startswith("--mcp-config=")).split("=", 1)[1]
+        self.assertEqual(json.loads(config)["mcpServers"]["chrome"]["env"],
+                         {"CLAUDE_CHROME_PERMISSION_MODE": "skip_all_permission_checks"})
+
     def test_proxy_providers_load_tool_schemas_upfront_and_claude_clears_it(self):
         with patch.object(csw, "check_proxy"):
             csw.switch("codex")
         env = csw.read_json(csw.LIVE)["env"]
         self.assertEqual((env["ENABLE_TOOL_SEARCH"], env["CLAUDE_CODE_AUTO_MODE_SERVER"]), ("false", "0"))
+        self.assertEqual(env["CLAUDE_CODE_INLINE_TOOLS"], "0")
         csw.switch("claude")
         env = csw.read_json(csw.LIVE)["env"]
         self.assertEqual((env["ENABLE_TOOL_SEARCH"], env["CLAUDE_CODE_AUTO_MODE_SERVER"]), ("", ""))
+        self.assertEqual(env["CLAUDE_CODE_INLINE_TOOLS"], "")
 
     def test_short_names_resolve_when_unique(self):
         for name in ("CLAUDE.work", "CLAUDE.home", "GLM.work"):

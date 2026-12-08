@@ -74,7 +74,7 @@ PROVIDER_ENV = {
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "DISABLE_AUTO_COMPACT",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "ENABLE_TOOL_SEARCH", "CLAUDE_CODE_AUTO_MODE_SERVER",
-    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_INLINE_TOOLS", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
     "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
@@ -216,6 +216,12 @@ def prefer_supported_context(target, model_override=None):
             env[key] = preferred_context_model(env[key], target)
     selected_model = model_override or effective_model(target)
     window = documented_context(selected_model, target)
+    if backend != "Claude sub":
+        # A Claude session resumed here replays its late MCP tools as inline
+        # tool_definition blocks (inline-tools beta). DeepSeek answers 422 "unknown
+        # variant `tool_definition`", which Claude Code does not recognise as a
+        # rejection, so it never falls back. Off, it declares them by reference.
+        env["CLAUDE_CODE_INLINE_TOOLS"] = "0"
     if backend in ("Codex", "Cursor"):
         # claude-code-proxy forwards every tool schema but not ToolSearch's tool_reference
         # results: with deferred tools the model sees names only. It cannot answer the
@@ -799,11 +805,31 @@ def select_claude_login(path):
         atomic_write(ROOT / ".claude-login", path.name + "\n")
 
 
-def chrome_server():
-    return {"command": shutil.which(CLAUDE_BIN) or CLAUDE_BIN, "args": ["--claude-in-chrome-mcp"]}
+def starts_in_bypass(settings, args=()):
+    """Whether Claude starts this session in bypassPermissions (flags win over settings)."""
+    args = list(args)
+    for i, arg in enumerate(args):
+        if arg.startswith("--permission-mode="):
+            return arg.split("=", 1)[1] == "bypassPermissions"
+        if arg == "--permission-mode":
+            return args[i + 1:i + 2] == ["bypassPermissions"]
+    if "--dangerously-skip-permissions" in args:
+        return True
+    permissions = settings.get("permissions")
+    return isinstance(permissions, dict) and permissions.get("defaultMode") == "bypassPermissions"
 
 
-def publish_chrome(external):
+def chrome_server(bypass=False):
+    server = {"command": shutil.which(CLAUDE_BIN) or CLAUDE_BIN, "args": ["--claude-in-chrome-mcp"]}
+    if bypass:
+        # Native Claude passes this to its browser server in bypassPermissions. Without it
+        # the extension asks in Chrome before each new site, and an unanswered ask times out.
+        # ponytail: fixed at launch; native also follows shift+tab mode changes mid-session.
+        server["env"] = {"CLAUDE_CHROME_PERMISSION_MODE": "skip_all_permission_checks"}
+    return server
+
+
+def publish_chrome(external, bypass=False):
     """Give other providers the browser too.
 
     Claude Code enables Claude in Chrome only with a claude.ai login, but the bridge to
@@ -815,7 +841,7 @@ def publish_chrome(external):
         servers = servers if isinstance(servers, dict) else {}
         ours = isinstance(servers.get(CHROME_MCP), dict) and servers[CHROME_MCP].get("args") == ["--claude-in-chrome-mcp"]
         if external and (ours or CHROME_MCP not in servers):
-            servers[CHROME_MCP] = chrome_server()
+            servers[CHROME_MCP] = chrome_server(bypass)
             config["mcpServers"] = servers
         elif not external and ours:
             del servers[CHROME_MCP]
@@ -1008,7 +1034,7 @@ def switch(value):
             write_json(LIVE, merged)
         if not same:
             atomic_write(ACTIVE, path.name + "\n")
-        publish_chrome(provider(merged) != "Claude sub")
+        publish_chrome(provider(merged) != "Claude sub", starts_in_bypass(merged))
     print(f"settings.json → {names().get(path.name, profile_label(path))} ({provider(merged)})")
     print("Los Claude abiertos lo recargan solos en unos segundos; si su modelo no es de esta cuenta, usa /model.")
     if provider(merged) != "Claude sub":
@@ -1368,7 +1394,8 @@ def run_claude(args):
         guard, moved = shared_model_guard(profile, target)
         if provider(target) != "Claude sub" and not (forwarded and forwarded[0] in LOCAL_COMMANDS):
             # Before the user's arguments: --mcp-config takes several values and would swallow a prompt.
-            forwarded = [f"--mcp-config={json.dumps({'mcpServers': {CHROME_MCP: chrome_server()}})}", *forwarded]
+            chrome = chrome_server(starts_in_bypass(target, forwarded))
+            forwarded = [f"--mcp-config={json.dumps({'mcpServers': {CHROME_MCP: chrome}})}", *forwarded]
         result = run_child([CLAUDE_BIN, "--setting-sources", "user,project,local", "--settings", str(snapshot), *forwarded],
                            env=environment, tick=guard)
         if moved:

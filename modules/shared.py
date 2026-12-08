@@ -352,7 +352,9 @@ def hook(api, payload, environment=None):
             # validate every explicit switch and any actually observed model.
             if (event == "PreModelSwitch" or model) and not hot.model_allowed(api, model, settings, catalog(settings)):
                 raise ValueError(f"El modelo {model!r} no pertenece a {api.profile_label(profile)}. Abre /model y elige uno de su catálogo")
-            if event == "PreModelSwitch" and not agent:
+            # Native Claude applies /model to its next request and agents keep their own model:
+            # waiting buys nothing. Other providers make agents inherit the session model.
+            if event == "PreModelSwitch" and not agent and not native:
                 hot.ensure_model_switch_idle(state)
         if event == "SessionStart" and not agent:
             state.update(model=payload.get("model") or state.get("model"), status="running")

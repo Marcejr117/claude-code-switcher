@@ -23,6 +23,15 @@ class SharedTest(unittest.TestCase):
         with patch.object(shared, "claude_parent", return_value=os.getpid()):
             return shared.hook(csw, {**self.payload, "hook_event_name": event, **values}, csw.read_json(csw.LIVE)["env"])
 
+    def test_native_model_switch_mid_turn_or_with_agents_is_allowed(self):
+        self.hook("SessionStart")
+        self.hook("UserPromptSubmit")
+        self.hook("SubagentStart", agent_id="worker")
+        with self.assertRaisesRegex(ValueError, "trabajando"):  # other providers: agents inherit the model
+            self.hook("PreModelSwitch", to_model="deepseek-v4-pro")
+        csw.switch("claude")
+        self.assertEqual(self.hook("PreModelSwitch", to_model="opus"), {})
+
     def test_published_picker_and_model_are_not_pinned(self):
         data = csw.read_json(csw.LIVE)
         self.assertEqual(data["env"]["ANTHROPIC_MODEL"], "")
