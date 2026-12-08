@@ -1,47 +1,59 @@
 #!/usr/bin/env bash
-# csw installer: copies the binary and support modules to the user's local prefix.
-# Optional: --with-proxy builds raine/claude-code-proxy for Codex/Cursor accounts.
+# csw installer for Linux. Running it again updates csw.
+#   Without cloning:  curl -fsSL https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.sh | bash
+#   With the proxy:   curl -fsSL https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.sh | bash -s -- --with-proxy
+#   From a clone:     ./install.sh [--with-proxy]
+# --with-proxy also installs the official claude-code-proxy build (needed for Codex and Cursor accounts).
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ref="${CSW_REF:-main}"
 bin_dir="${HOME}/.local/bin"
 data_dir="${HOME}/.local/share/csw"
 with_proxy=0
 [ "${1:-}" = "--with-proxy" ] && with_proxy=1
 
-if ! command -v python3 >/dev/null; then
-    echo "error: python3 is required" >&2; exit 1
-fi
 if ! python3 -c 'import tomllib' 2>/dev/null; then
-    echo "error: csw needs python3 >= 3.11 (tomllib)" >&2; exit 1
+    echo "csw necesita python3 3.11 o posterior" >&2; exit 1
+fi
+command -v claude >/dev/null || echo "aviso: no encuentro Claude Code; instálalo antes de usar csw: https://claude.com/claude-code" >&2
+
+temp="$(mktemp -d)"
+trap 'rm -rf "$temp"' EXIT
+here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
+if [ ! -f "$here/csw" ]; then
+    # Run through curl | bash: fetch the repository instead of a clone.
+    curl -fsSL "https://github.com/Marcejr117/claude-code-switcher/archive/refs/heads/${ref}.tar.gz" | tar -xz -C "$temp"
+    here="$(find "$temp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 fi
 
 install -Dm 755 "$here/csw" "$bin_dir/csw"
 install -d "$data_dir"
 install -m 644 "$here/modules"/*.py "$data_dir/"
-echo "installed: $bin_dir/csw (+ $(ls "$here/modules" | wc -l) modules in $data_dir)"
+echo "csw instalado en $bin_dir"
+case ":$PATH:" in *":$bin_dir:"*) ;; *) echo "Añade $bin_dir a tu PATH (por ejemplo en ~/.bashrc)";; esac
 
 if [ "$with_proxy" = 1 ]; then
-    if ! command -v cargo >/dev/null; then
-        echo "error: --with-proxy needs cargo (https://rustup.rs)" >&2; exit 1
+    case "$(uname -m)" in aarch64|arm64) arch=arm64;; *) arch=amd64;; esac
+    base="https://github.com/raine/claude-code-proxy/releases/latest/download"
+    asset="claude-code-proxy-linux-${arch}.tar.gz"
+    curl -fsSL "$base/$asset" -o "$temp/$asset"
+    expected="$(curl -fsSL "$base/claude-code-proxy-linux-${arch}.sha256" | awk '{print $1}')"
+    if [ "$(sha256sum "$temp/$asset" | awk '{print $1}')" != "$expected" ]; then
+        echo "El hash de $asset no coincide con el publicado; no se instala el proxy" >&2; exit 1
     fi
-    src="${TMPDIR:-/tmp}/claude-code-proxy"
-    rm -rf "$src"
-    git clone --depth 1 https://github.com/raine/claude-code-proxy.git "$src"
-    (cd "$src" && cargo build --release)
-    install -Dm 755 "$src/target/release/claude-code-proxy" "$bin_dir/claude-code-proxy"
-    install -Dm 644 "$here/contrib/systemd/claude-code-proxy.service" \
-        "${HOME}/.config/systemd/user/claude-code-proxy.service"
-    install -Dm 644 "$here/contrib/systemd/claude-code-proxy@.service" \
-        "${HOME}/.config/systemd/user/claude-code-proxy@.service"
+    mkdir "$temp/proxy" && tar -xzf "$temp/$asset" -C "$temp/proxy"
+    install -Dm 755 "$(find "$temp/proxy" -type f -name claude-code-proxy | head -n 1)" "$bin_dir/claude-code-proxy"
+    install -Dm 644 "$here/contrib/systemd/claude-code-proxy.service" "${HOME}/.config/systemd/user/claude-code-proxy.service"
+    install -Dm 644 "$here/contrib/systemd/claude-code-proxy@.service" "${HOME}/.config/systemd/user/claude-code-proxy@.service"
     systemctl --user daemon-reload
-    rm -rf "$src"
-    echo "installed: claude-code-proxy + systemd units"
+    echo "claude-code-proxy instalado ($("$bin_dir/claude-code-proxy" --version))"
 fi
 
+"$bin_dir/csw" init
+
 echo
-echo "next steps:"
-echo "  1. add a provider:      csw add glm|deepseek|orcarouter|claude <name>"
-echo "  2. list profiles:       csw list"
-echo "  3. switch profile:      csw <profile>     (or: csw run <profile> to keep others open)"
-echo "  4. optional shell wrapper and statusline: see contrib/"
+echo "Listo. Lo básico:"
+echo "  csw list                     tus cuentas, numeradas"
+echo "  csw 2                        cambiar a la cuenta 2"
+echo "  csw add <proveedor> <nombre> añadir una cuenta (claude, codex, deepseek, glm, orcarouter)"
+echo "  csw help                     el resto"

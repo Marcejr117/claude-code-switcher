@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 
 import test_csw
 
@@ -13,6 +14,26 @@ shared = csw.shared_module()
 
 
 class InheritanceTest(unittest.TestCase):
+    def setUp(self):
+        # The hook reads the live provider; never the developer's real settings.json.
+        temp = tempfile.TemporaryDirectory(prefix="csw-test-")
+        self.addCleanup(temp.cleanup)
+        live, self.old_live = Path(temp.name) / "settings.json", csw.LIVE
+        csw.LIVE = live
+        self.addCleanup(setattr, csw, "LIVE", self.old_live)
+        csw.write_json(live, {"env": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"}})
+
+    def test_native_claude_agents_keep_their_own_model_and_effort(self):
+        csw.write_json(csw.LIVE, {"env": {}})
+        self.assertEqual(shared.inherit_tool(csw, {"tool_name": "Agent", "tool_input": {
+            "prompt": "fixture", "model": "haiku", "effort": "low"}}), {})
+
+    def test_the_session_route_outranks_settings_json(self):
+        csw.write_json(csw.LIVE, {"env": {}})  # Claude selected globally, but this is a csw run codex session
+        payload = {"tool_name": "Agent", "tool_input": {"prompt": "fixture", "model": "haiku"}}
+        with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18766"}):
+            self.assertEqual(shared.inherit_tool(csw, payload)["hookSpecificOutput"]["updatedInput"], {"prompt": "fixture"})
+
     def test_install_is_idempotent_and_keeps_permission_flow(self):
         settings = {"env": {}, "hooks": {}}
         shared.install(csw, settings)
