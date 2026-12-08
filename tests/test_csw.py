@@ -177,6 +177,32 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual((env["ENABLE_TOOL_SEARCH"], env["CLAUDE_CODE_AUTO_MODE_SERVER"]), ("", ""))
         self.assertEqual(env["CLAUDE_CODE_INLINE_TOOLS"], "")
 
+    def test_init_registers_the_current_claude_login_once(self):
+        root = csw.ROOT
+        (root / csw.ALIASES["claude"]).unlink()  # a fresh install has no Claude profile
+        csw.write_json(root / ".claude.json", {"oauthAccount": {"emailAddress": "Ana.Lopez@example.invalid"}})
+        csw.write_json(root / ".credentials.json", {"claudeAiOauth": {"refreshToken": "r"}})
+        with patch("builtins.print"):
+            self.assertEqual(csw.main(["init"]), 0)
+        path = root / "settings.json.CLAUDE.ana-lopez.bak"
+        self.assertEqual(csw.provider(csw.read_json(path)), "Claude sub")
+        self.assertEqual(csw.claude_login(), path.name)
+        self.assertEqual(csw.resolve("ana-lopez"), path)
+        self.assertTrue((root / "accounts/claude/ana-lopez").is_dir())
+        before = path.read_bytes()
+        with patch("builtins.print") as output:
+            csw.main(["init"])  # idempotent
+        self.assertIn("Ya configurado", output.call_args.args[0])
+        self.assertEqual(before, path.read_bytes())
+
+    def test_init_without_a_login_only_explains(self):
+        (csw.ROOT / csw.ALIASES["claude"]).unlink()
+        (csw.ROOT / ".credentials.json").unlink()
+        with patch("builtins.print") as output:
+            self.assertEqual(csw.init(), 0)
+        self.assertIn("/login", output.call_args.args[0])
+        self.assertFalse(list(csw.ROOT.glob("settings.json.CLAUDE*")))
+
     def test_short_names_resolve_when_unique(self):
         for name in ("CLAUDE.work", "CLAUDE.home", "GLM.work"):
             csw.write_json(csw.ROOT / f"settings.json.{name}.bak", self.native)

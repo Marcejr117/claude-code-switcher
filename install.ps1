@@ -1,11 +1,15 @@
-# csw installer for Windows: copies csw and its modules to the user's local prefix
-# and adds a csw.cmd launcher. Optional: -WithProxy builds raine/claude-code-proxy.
-param([switch]$WithProxy)
+# csw installer for Windows. Running it again updates csw.
+#   Without cloning:  irm https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.ps1 | iex
+#   With the proxy:   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.ps1))) -WithProxy
+#   From a clone:     .\install.ps1 [-WithProxy]
+# -WithProxy also installs the official claude-code-proxy build (needed for Codex and Cursor accounts).
+param([switch]$WithProxy, [string]$Ref = 'main')
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is far slower with the progress bar
 
-$here = $PSScriptRoot
 $binDir = Join-Path $HOME '.local\bin'
 $dataDir = Join-Path $HOME '.local\share\csw'
+$temp = Join-Path ([IO.Path]::GetTempPath()) "csw-install-$PID"
 
 # The py launcher avoids the Microsoft Store python.exe stub.
 $python = $null
@@ -15,38 +19,63 @@ foreach ($candidate in @(@('py', '-3'), @('python'))) {
         if ($LASTEXITCODE -eq 0 -and $exe) { $python = $exe.Trim(); break }
     }
 }
-if (-not $python) { throw 'csw needs Python >= 3.11 (tomllib). Install it from python.org or: winget install Python.Python.3.12' }
-
-New-Item -ItemType Directory -Force $binDir, $dataDir | Out-Null
-Copy-Item (Join-Path $here 'csw') (Join-Path $binDir 'csw') -Force
-Copy-Item (Join-Path $here 'modules\*.py') $dataDir -Force
-Copy-Item (Join-Path $here 'contrib\csw.ps1') $dataDir -Force
-# cmd shim: works from cmd, PowerShell and Git Bash alike.
-Set-Content (Join-Path $binDir 'csw.cmd') "@`"$python`" `"%~dp0csw`" %*" -Encoding ASCII
-Write-Host "installed: $binDir\csw (+ csw.cmd, modules in $dataDir) using $python"
-
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($userPath -split ';') -notcontains $binDir) {
-    [Environment]::SetEnvironmentVariable('Path', "$binDir;$userPath", 'User')
-    Write-Host "added $binDir to the user PATH (open a new terminal)"
+if (-not $python) { throw 'csw necesita Python 3.11 o posterior. Instálalo con: winget install Python.Python.3.12' }
+if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
+    Write-Warning 'No encuentro Claude Code. Instálalo antes de usar csw: https://claude.com/claude-code'
 }
 
-if ($WithProxy) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw '-WithProxy needs cargo (https://rustup.rs)' }
-    $src = Join-Path ([IO.Path]::GetTempPath()) 'claude-code-proxy'
-    Remove-Item -Recurse -Force $src -ErrorAction SilentlyContinue
-    git clone --depth 1 https://github.com/raine/claude-code-proxy.git $src
-    if ($LASTEXITCODE) { throw 'git clone failed' }
-    Push-Location $src
-    try { cargo build --release; if ($LASTEXITCODE) { throw 'cargo build failed' } } finally { Pop-Location }
-    Copy-Item (Join-Path $src 'target\release\claude-code-proxy.exe') $binDir -Force
-    Remove-Item -Recurse -Force $src
-    Write-Host 'installed: claude-code-proxy.exe (csw starts it on demand; no service needed)'
+try {
+    New-Item -ItemType Directory -Force $binDir, $dataDir, $temp | Out-Null
+    $here = $PSScriptRoot
+    if (-not $here -or -not (Test-Path (Join-Path $here 'csw'))) {
+        # Run through irm | iex: fetch the repository instead of a clone.
+        $zip = Join-Path $temp 'csw.zip'
+        Invoke-WebRequest "https://github.com/Marcejr117/claude-code-switcher/archive/refs/heads/$Ref.zip" -OutFile $zip -UseBasicParsing
+        Expand-Archive $zip $temp -Force
+        $here = (Get-ChildItem $temp -Directory | Select-Object -First 1).FullName
+    }
+
+    Copy-Item (Join-Path $here 'csw') (Join-Path $binDir 'csw') -Force
+    Copy-Item (Join-Path $here 'modules\*.py') $dataDir -Force
+    Copy-Item (Join-Path $here 'contrib\csw.ps1') $dataDir -Force
+    # cmd shim: works from cmd, PowerShell and Git Bash alike.
+    Set-Content (Join-Path $binDir 'csw.cmd') "@`"$python`" `"%~dp0csw`" %*" -Encoding ASCII
+    Write-Host "csw instalado en $binDir (Python: $python)"
+
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (($userPath -split ';') -notcontains $binDir) {
+        [Environment]::SetEnvironmentVariable('Path', "$binDir;$userPath", 'User')
+        Write-Host "Añadido $binDir al PATH: abre una terminal nueva para usar csw."
+    }
+    $env:Path = "$binDir;$env:Path"
+
+    if ($WithProxy) {
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+        $asset = "claude-code-proxy-windows-$arch.zip"
+        $base = 'https://github.com/raine/claude-code-proxy/releases/latest/download'
+        Invoke-WebRequest "$base/$asset" -OutFile (Join-Path $temp $asset) -UseBasicParsing
+        $expected = ((Invoke-WebRequest "$base/claude-code-proxy-windows-$arch.sha256" -UseBasicParsing).Content -split '\s+')[0]
+        $actual = (Get-FileHash (Join-Path $temp $asset) -Algorithm SHA256).Hash
+        if ($actual -ne $expected) { throw "El hash de $asset no coincide con el publicado; no se instala el proxy" }
+        Expand-Archive (Join-Path $temp $asset) (Join-Path $temp 'proxy') -Force
+        $target = Join-Path $binDir 'claude-code-proxy.exe'
+        if (Test-Path $target) {
+            # A running proxy locks its exe, but Windows lets it be renamed; it keeps running until restarted.
+            Remove-Item "$target.old" -Force -ErrorAction SilentlyContinue
+            Move-Item $target "$target.old" -Force
+        }
+        Copy-Item (Get-ChildItem (Join-Path $temp 'proxy') -Recurse -Filter 'claude-code-proxy.exe' | Select-Object -First 1).FullName $target
+        Write-Host "claude-code-proxy instalado ($(& $target --version)). csw lo arranca cuando hace falta."
+    }
+
+    & (Join-Path $binDir 'csw.cmd') init
+} finally {
+    Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
 }
 
 Write-Host ''
-Write-Host 'next steps:'
-Write-Host '  1. add a provider:      csw add glm|deepseek|orcarouter|claude <name>'
-Write-Host '  2. list profiles:       csw list'
-Write-Host '  3. switch profile:      csw <profile>     (or: csw run <profile> to keep others open)'
-Write-Host "  4. optional wrapper:    add  . `"$dataDir\csw.ps1`"  to your `$PROFILE"
+Write-Host 'Listo. Lo básico:'
+Write-Host '  csw list                     tus cuentas, numeradas'
+Write-Host '  csw 2                        cambiar a la cuenta 2'
+Write-Host '  csw add <proveedor> <nombre> añadir una cuenta (claude, codex, deepseek, glm, orcarouter)'
+Write-Host '  csw help                     el resto'

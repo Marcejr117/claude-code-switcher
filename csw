@@ -1043,10 +1043,35 @@ def switch(value):
         print("Cursor: texto comprobado; su adaptador no admite todavía las herramientas nativas. Esas llamadas devuelven un error explícito.")
 
 
+def init():
+    """First run: register the login Claude Code already has as claude:<user of its email>."""
+    existing = sorted(ROOT.glob("settings.json.CLAUDE*.bak"))
+    if existing:
+        print(f"Ya configurado: {', '.join(profile_label(p) for p in existing)}. Tus cuentas: csw list")
+        return 0
+    if not load_json(ROOT / ".credentials.json").get("claudeAiOauth"):
+        print("Inicia sesión en Claude Code (claude y luego /login) y ejecuta csw init para registrar esa cuenta.")
+        return 0
+    email = str(load_json(global_config()).get("oauthAccount", {}).get("emailAddress") or "")
+    slug = re.sub(r"[^a-z0-9_-]+", "-", email.split("@")[0].lower()).strip("-_")[:32] or "main"
+    path = profile_path(f"settings.json.CLAUDE.{slug}.bak")
+    with locked():
+        target = merge_provider(read_json(LIVE) if LIVE.is_file() else {}, CLAUDE_PROFILE)
+        prepare_native_account(slug, target)
+        write_json(path, target)
+        set_name(path, f"Claude ({slug})")
+        atomic_write(ROOT / ".claude-login", path.name + "\n")
+        if not active():
+            atomic_write(ACTIVE, path.name + "\n")
+    print(f"Registrado tu login de Claude Code como claude:{slug}.")
+    print("Añade más cuentas con csw add claude|codex|deepseek|glm|orcarouter <nombre> y cambia con csw <número>.")
+    return 0
+
+
 def show_list(archives=False):
     entries = list(profiles(archives))
     if not entries:
-        print("Sin perfiles todavía. Crea uno: csw add glm|deepseek|orcarouter|claude|codex|cursor <nombre>")
+        print("Sin perfiles todavía. Registra tu login de Claude con csw init o crea una cuenta: csw add <proveedor> <nombre>")
         return
     labels = names()
     width = max(len(profile_label(ROOT / name)) for name in entries)
@@ -1593,6 +1618,8 @@ def main(args):
         select_model(args[1], args[2] if len(args) == 3 else None)
     elif args[0] in ("remove", "rm") and len(args) == 2:
         remove_account(args[1])
+    elif args[0] == "init" and len(args) == 1:
+        return init()
     elif args[0] == "restore" and len(args) == 2:
         restore_account(args[1])
     elif args[0] == "rename" and len(args) == 3:

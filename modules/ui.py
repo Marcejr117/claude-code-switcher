@@ -82,6 +82,7 @@ CUENTAS — perfil = proveedor o proveedor:nombre
                                   Nueva cuenta; nombre corto, como trabajo o marce3
   csw login <perfil>               Renovar; Codex muestra URL corta + código
   csw login <perfil> --browser     Usar navegador en Codex; Claude/Cursor ya lo usan
+  csw init                        Registrar el login actual de Claude Code como cuenta
   csw rename <perfil> <nombre>     Renombrar la cuenta (Claude, GLM, DeepSeek, OrcaRouter)
   csw name <perfil> <etiqueta>     Cambiar el nombre visible, no el login
                                   En Codex principal, un nombre corto añade codex:nombre

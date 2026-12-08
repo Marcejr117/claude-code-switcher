@@ -8,12 +8,13 @@ live `settings.json`, and running sessions pick up the change without a restart.
 
 ```
 $ csw list
->  1  glm:main            GLM main            GLM glm-5.3[1m]
->  2  deepseek:main       DeepSeek main       DeepSeek deepseek-v4-pro
->  3  orcarouter:principal OrcaRouter principal OrcaRouter orcarouter/auto
->  4  codex:personal      Codex personal      Codex gpt-5.6-sol
-$ csw orcarouter:principal
-Cambio preparado... abre /model en la MISMA sesión. No reinicies.
+>  1  claude:ana        Claude sub claude-opus-5-5
+   2  claude:work       Claude sub claude-fable-5-2
+   3  codex:personal    Codex      gpt-6.2-astra
+   4  deepseek:main     DeepSeek   deepseek-v4-pro
+$ csw 4
+settings.json → DeepSeek (main) (DeepSeek)
+Los Claude abiertos lo recargan solos en unos segundos; si su modelo no es de esta cuenta, usa /model.
 ```
 
 ## How it works
@@ -33,8 +34,9 @@ Cambio preparado... abre /model en la MISMA sesión. No reinicies.
   documented windows are enforced via `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, with
   auto-compaction set at 75% of the window. Unknown models stay on Claude
   Code's native defaults.
-- **Subagent inheritance**: profiles default to `CLAUDE_CODE_SUBAGENT_MODEL=inherit`
-  so subagents follow the session's live `/model` and `/effort`.
+- **Subagents**: under Claude, agents keep the model and effort they ask for.
+  Other providers do not know Claude's model names, so there agents inherit
+  the session's live `/model` and `/effort`.
 
 API keys live only in the profile files under `~/.claude`, created with mode
 `0600` and prompted hidden. Nothing is sent anywhere except the provider you
@@ -42,96 +44,80 @@ configured.
 
 ## Install
 
-Requirements: Linux, `python3 >= 3.11`, [Claude Code](https://claude.com/claude-code)
-installed.
+Requirements: [Claude Code](https://claude.com/claude-code) and Python 3.11 or
+newer (Windows: `winget install Python.Python.3.12`). Log in to Claude Code
+once before installing, so csw can register that account.
 
-```sh
-git clone https://github.com/Marcejr117/claude-code-switcher.git
-cd claude-code-switcher
-./install.sh
-```
-
-That installs `csw` to `~/.local/bin` and its support modules to
-`~/.local/share/csw` (make sure `~/.local/bin` is on your `PATH`).
-
-### Windows
-
-Requirements: Windows 10/11, Python >= 3.11 (`winget install Python.Python.3.12`),
-Claude Code with Git Bash (Claude Code runs the `csw` hooks through it).
+Windows (PowerShell):
 
 ```powershell
-git clone https://github.com/Marcejr117/claude-code-switcher.git
-cd claude-code-switcher
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+irm https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.ps1 | iex
 ```
 
-Same layout as Linux (`%USERPROFILE%\.local\bin\csw` plus a `csw.cmd` launcher,
-modules in `%USERPROFILE%\.local\share\csw`); the installer adds `.local\bin` to
-the user `PATH`. Differences from Linux:
+Linux:
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.sh | bash
+```
+
+That is all. The installer puts `csw` in `~/.local/bin` (and adds it to the
+`PATH` on Windows), then runs `csw init`, which registers the Claude account you
+are logged into as `claude:<user part of its email>`. Run the same line again to
+update csw.
+
+For Codex or Cursor accounts you also need
+[claude-code-proxy](https://github.com/raine/claude-code-proxy). Add it with the
+proxy option, which downloads its official build and checks its SHA-256:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.ps1))) -WithProxy
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.sh | bash -s -- --with-proxy
+```
+
+From a clone, `.\install.ps1 [-WithProxy]` or `./install.sh [--with-proxy]` does
+the same with the local files.
+
+### Windows notes
+
+- Claude Code runs the csw hooks through Git Bash, which it already needs.
 - Background services (DeepSeek adapter, Codex/Cursor proxy) run as detached
   processes instead of systemd units; pid and log files live in
-  `~/.claude/services`. `enable` adds a per-user logon entry
-  (`HKCU\...\Run`, started through `pythonw`, no admin, no console window).
-- `install.ps1 -WithProxy` builds `claude-code-proxy.exe` from source. Use
-  0.1.48 or newer (needs a recent stable Rust, e.g. `rustup update stable`):
-  older builds only accept a fixed model list and reject newer Codex models.
+  `~/.claude/services`, and `enable` adds a per-user logon entry
+  (`HKCU\...\Run`, no admin, no console window).
 - File modes (`0600`) do not apply; profiles rely on the user profile ACL.
 - `csw rm` cannot see the environment of Claude sessions started without csw,
-  so close those yourself before removing an account (sessions opened with
-  `csw run` are still detected).
-- Optional `claude` wrapper for PowerShell: add
-  `. "$HOME\.local\share\csw\csw.ps1"` to your `$PROFILE`.
+  so close those yourself before removing an account.
 
-Before the first switch, save your current Claude subscription as the primary
-profile so you can come back to it: `csw save CLAUDE.bak "Claude Max"`.
+### Optional extras in `contrib/`
 
-Optional pieces in `contrib/`:
-
-- `csw.sh` — a `claude()` shell wrapper that routes every launch through
-  `csw launch` (reads the shared live settings):
-
-  ```sh
-  echo 'source ~/.local/share/csw/csw.sh' >> ~/.zshrc   # or ~/.bashrc
-  install -Dm 644 contrib/csw.sh ~/.local/share/csw/csw.sh
-  ```
-
-- `statusline.sh` — minimal status line showing provider · profile · model ·
-  context window · cwd. Personal settings (this included) survive profile
-  switches:
-
-  ```sh
-  install -Dm 755 contrib/statusline.sh ~/.local/share/csw/statusline.sh
-  claude config set --global statusLine '{"type":"command","command":"bash ~/.local/share/csw/statusline.sh"}'
-  ```
-
-- `systemd/` — user units for the subscription proxy (see below).
+- `statusline.sh`: a status line showing provider · profile · model · context.
+- `systemd/`: user units for the proxy on Linux (installed with `--with-proxy`).
 
 ## Quickstart
 
-Each provider needs one account. On a fresh install, accounts are seeded from
-built-in templates (base URL, sane default model, subagent inheritance); your
-API key is prompted hidden and stored only in `~/.claude` with mode `0600`.
-
 ```sh
-csw add glm main          # direct Z.ai API key, hidden prompt
-csw add deepseek main     # direct DeepSeek API key
-csw add orcarouter main   # any Anthropic-compatible router
-csw add claude max2       # another Claude subscription (browser login)
-csw add codex personal    # ChatGPT subscription via proxy (device-code login)
-csw add cursor work
+csw list                       # your accounts, numbered; > marks the selected one
+csw 2                          # switch every Claude Code session to account 2
+csw codex                      # or by name, when only one account matches
+csw run deepseek               # open one session on an account, leave the rest alone
 
-csw list                  # numbered profiles
-csw 3                     # switch by number or name
-csw run glm:main          # open a profile without closing other sessions
+csw add claude work            # another Claude subscription (browser login, once)
+csw add codex personal         # ChatGPT subscription via the proxy (device code)
+csw add deepseek main          # API-key providers ask for the key, hidden
+csw add glm main
+csw add orcarouter main
 
-csw models glm:main       # provider's real catalog
-csw model glm:main glm-5.3   # set the profile's model
-csw active                # what the live settings point at
+csw rename <account> <name>    # rename an account
+csw doctor                     # what each account is missing, with the fix
+csw help                       # everything else
 ```
 
-Inside Claude Code, `/model` shows the profile's own picker, built from the
-provider catalog with context windows included.
+Open Claude Code as usual (`claude ...`): it uses the selected account. Inside
+it, `/model` lists that account's models with their context windows. Switching
+with `csw <n>` reaches the sessions already open within a few seconds.
 
 ## Several Claude accounts
 
@@ -161,9 +147,10 @@ selected, for Claude and for the `chrome` server alike.
 
 Codex and Cursor accounts are routed through
 [claude-code-proxy](https://github.com/raine/claude-code-proxy) (MIT, third
-party — not part of this project). `install.sh --with-proxy` clones, builds and
-installs it with the systemd user units from `contrib/systemd/`. Each proxy
-account runs as its own systemd unit with an isolated config directory.
+party — not part of this project). The installers' proxy option downloads its
+official release and checks its SHA-256. Each proxy account runs as its own
+service (a systemd user unit on Linux, a background process on Windows) with an
+isolated config directory, and csw starts it when needed.
 
 **Note:** routing a ChatGPT or Cursor subscription through an unofficial proxy
 may violate those providers' terms of service. Use it at your own risk.
