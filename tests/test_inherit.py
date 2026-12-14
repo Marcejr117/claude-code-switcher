@@ -22,6 +22,11 @@ class InheritanceTest(unittest.TestCase):
         csw.LIVE = live
         self.addCleanup(setattr, csw, "LIVE", self.old_live)
         csw.write_json(live, {"env": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"}})
+        # The session's own route wins over settings.json; the developer's must not leak in.
+        clean = unittest.mock.patch.dict(os.environ)
+        clean.start()
+        self.addCleanup(clean.stop)
+        os.environ.pop("ANTHROPIC_BASE_URL", None)
 
     def test_native_claude_agents_keep_their_own_model_and_effort(self):
         csw.write_json(csw.LIVE, {"env": {}})

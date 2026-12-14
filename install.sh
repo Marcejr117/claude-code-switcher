@@ -29,6 +29,8 @@ fi
 install -Dm 755 "$here/csw" "$bin_dir/csw"
 install -d "$data_dir"
 install -m 644 "$here/modules"/*.py "$data_dir/"
+# Skills that ship with csw (e.g. /delegar); other skills in that folder are left alone.
+mkdir -p "${HOME}/.claude/skills" && cp -R "$here/contrib/skills/." "${HOME}/.claude/skills/"
 echo "csw instalado en $bin_dir"
 case ":$PATH:" in *":$bin_dir:"*) ;; *) echo "Añade $bin_dir a tu PATH (por ejemplo en ~/.bashrc)";; esac
 

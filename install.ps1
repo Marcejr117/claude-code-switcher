@@ -38,6 +38,10 @@ try {
     Copy-Item (Join-Path $here 'csw') (Join-Path $binDir 'csw') -Force
     Copy-Item (Join-Path $here 'modules\*.py') $dataDir -Force
     Copy-Item (Join-Path $here 'contrib\csw.ps1') $dataDir -Force
+    # Skills that ship with csw (e.g. /delegar); other skills in that folder are left alone.
+    $skills = Join-Path $HOME '.claude\skills'
+    New-Item -ItemType Directory -Force $skills | Out-Null
+    Copy-Item (Join-Path $here 'contrib\skills\*') $skills -Recurse -Force
     # cmd shim: works from cmd, PowerShell and Git Bash alike.
     Set-Content (Join-Path $binDir 'csw.cmd') "@`"$python`" `"%~dp0csw`" %*" -Encoding ASCII
     Write-Host "csw instalado en $binDir (Python: $python)"

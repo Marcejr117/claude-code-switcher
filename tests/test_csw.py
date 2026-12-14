@@ -177,6 +177,23 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual((env["ENABLE_TOOL_SEARCH"], env["CLAUDE_CODE_AUTO_MODE_SERVER"]), ("", ""))
         self.assertEqual(env["CLAUDE_CODE_INLINE_TOOLS"], "")
 
+    def test_delegate_runs_a_bare_edit_only_session_on_the_named_account(self):
+        with patch.object(csw, "run_child", return_value=0) as call:
+            self.assertEqual(csw.main(["delegate", "deepseek", "change", "this"]), 0)
+            external = call.call_args.args[0]
+            with patch.object(csw.sys, "stdin", io.StringIO("from stdin\n")):
+                csw.main(["delegate", "claude"])
+            native = call.call_args.args[0]
+        self.assertIn("--bare", external)
+        self.assertEqual(external[external.index("-p") + 1], "change this")
+        self.assertEqual(external[external.index("--tools") + 1], "Read,Edit,Write,Grep,Glob")
+        self.assertEqual(external[external.index("--permission-mode") + 1], "acceptEdits")
+        self.assertFalse(any(a.startswith("--mcp-config") for a in external))  # no browser for an executor
+        self.assertNotIn("--bare", native)  # a subscription login needs OAuth, which --bare never reads
+        self.assertEqual(native[native.index("-p") + 1], "from stdin\n")
+        with patch.object(csw.sys, "stdin", io.StringIO("  ")), self.assertRaisesRegex(ValueError, "Falta la tarea"):
+            csw.main(["delegate", "deepseek"])
+
     def test_init_registers_the_current_claude_login_once(self):
         root = csw.ROOT
         (root / csw.ALIASES["claude"]).unlink()  # a fresh install has no Claude profile

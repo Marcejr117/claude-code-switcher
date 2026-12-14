@@ -143,6 +143,27 @@ The extension pairs with one claude.ai account: it only connects while Chrome is
 signed in to claude.ai with the same account as the Claude login csw has
 selected, for Claude and for the `chrome` server alike.
 
+## One model directs, others write the code
+
+`csw delegate <account> [task]` hands one self-contained code change to another
+account: a fresh headless Claude Code session with no history, memory or hooks
+(`--bare`), allowed only to read and edit files, that ends with `OK: …` or
+`FAIL: …`. Without a task it reads it from standard input.
+
+The `/delegar` skill, installed with csw, turns any session into the
+orchestrator: it reads only what it needs, splits the work into small orders,
+sends each one with `csw delegate` (DeepSeek by default), reviews the diff and
+rephrases an order that failed, up to twice, before trying another account. So
+a session on OrcaRouter can direct while DeepSeek or Codex spend the tokens:
+
+```sh
+csw run orcarouter
+> /delegar in tienda.py make total() take an optional shipping cost. Executor: deepseek
+```
+
+A Claude subscription account cannot use `--bare` (it signs in with OAuth), so
+as an executor it still reads your CLAUDE.md.
+
 ## Subscription proxy (Codex / Cursor, optional)
 
 Codex and Cursor accounts are routed through

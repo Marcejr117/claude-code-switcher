@@ -1417,7 +1417,7 @@ def run_claude(args):
         # User scope owns MCP servers, skills and agents. Keep it enabled and
         # override only the provider, so hooks and permission lists load once.
         guard, moved = shared_model_guard(profile, target)
-        if provider(target) != "Claude sub" and not (forwarded and forwarded[0] in LOCAL_COMMANDS):
+        if provider(target) != "Claude sub" and not (forwarded and forwarded[0] in LOCAL_COMMANDS) and "--bare" not in forwarded:
             # Before the user's arguments: --mcp-config takes several values and would swallow a prompt.
             chrome = chrome_server(starts_in_bypass(target, forwarded))
             forwarded = [f"--mcp-config={json.dumps({'mcpServers': {CHROME_MCP: chrome}})}", *forwarded]
@@ -1442,6 +1442,30 @@ def prune_run_settings(directory, max_age=86400):
                 snapshot.unlink()
         except OSError:
             continue  # in use by a running Claude on Windows: next time
+
+
+DELEGATE_PROMPT = (
+    "You are an executor. Another model planned this change and gives you only what you need. "
+    "Apply exactly the requested change, in the files it names; read what you need. "
+    "Do not refactor, rename or reformat anything else. If the request is ambiguous or impossible, "
+    "change nothing and say why. End with one line: 'OK: <what changed, file and function>' "
+    "or 'FAIL: <what blocked you and what you would need to know>'.")
+
+
+def delegate(args):
+    """Hand one self-contained code change to another account: a fresh headless Claude Code
+    session with no history, memory or hooks, that may only read and edit files."""
+    if not args:
+        raise ValueError("Usa csw delegate <cuenta> [tarea]; sin tarea la lee de la entrada estándar")
+    task = " ".join(args[1:]) or sys.stdin.read()
+    if not task.strip():
+        raise ValueError("Falta la tarea")
+    # --bare drops CLAUDE.md, memory and hooks, but signs in only with an API key or token:
+    # a Claude subscription account runs without it.
+    bare = [] if provider(selected_data(resolve(args[0]))) == "Claude sub" else ["--bare"]
+    return run_claude([args[0], "--", *bare, "-p", task, "--tools", "Read,Edit,Write,Grep,Glob",
+                       "--permission-mode", "acceptEdits", "--no-session-persistence",
+                       "--append-system-prompt", DELEGATE_PROMPT])
 
 
 def run_child(command, env, tick=None):
@@ -1647,6 +1671,8 @@ def main(args):
         return doctor()
     elif args[0] == "run":
         return run_claude(args[1:])
+    elif args[0] == "delegate":
+        return delegate(args[1:])
     elif args[0] == "launch":
         return launch_claude(args[1:])
     elif args[0] == "monitor":

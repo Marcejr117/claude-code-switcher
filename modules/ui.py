@@ -60,6 +60,7 @@ CUENTA ACTUAL Y ARRANQUE AISLADO
   csw list --all                   También snapshots históricos
   csw active                      Ver perfil global, modelo y contexto configurado
   csw run [perfil] [-- opciones]   Abrir Claude con conexión fija e independiente
+  csw delegate <perfil> [tarea]    Un cambio de código hecho por otra cuenta, sin contexto (skill /delegar)
   Úsalo solo si quieres que csw NO cambie la conexión de esa sesión.
   csw 2 usa el número de csw list, NO la opción 2 del menú principal.
 
