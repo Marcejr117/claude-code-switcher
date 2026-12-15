@@ -64,7 +64,10 @@ CUENTA ACTUAL Y ARRANQUE AISLADO
   csw open [nombre|id] [opciones]  Abrir cualquier sesión desde cualquier carpeta; sin nombre, elegir de la lista
                                   Si sigue en segundo plano se conecta a ella; --stop la para y la abre aquí
   csw sessions [texto]             Listar o buscar sesiones
-  csw delegate <perfil> [tarea]    Un cambio de código hecho por otra cuenta, sin contexto (skill /delegar)
+  csw delegate <perfil> [--model <id>] [tarea]
+                                  Un cambio de código hecho por otra cuenta, sin contexto (skill /delegar)
+  csw orchestrate [encargo]        GPT-6.3 Astra persistente dirige en Codex; programan las demás cuentas
+                                  --continue retoma el último
   Úsalo solo si quieres que csw NO cambie la conexión de esa sesión.
   csw 2 usa el número de csw list, NO la opción 2 del menú principal.
 

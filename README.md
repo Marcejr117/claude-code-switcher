@@ -181,6 +181,28 @@ csw run orcarouter
 A Claude subscription account cannot use `--bare` (it signs in with OAuth), so
 as an executor it still reads your CLAUDE.md.
 
+### For hours: a persistent orchestrator
+
+`csw orchestrate <what you want>` opens Codex CLI with GPT-6.3 Astra in
+persistent mode, which keeps working on one task for up to a day. It plans,
+writes the tests and judges the result; the code is written by the accounts you
+name, through `csw delegate`:
+
+```sh
+cd my-project
+csw orchestrate "a static site generator. Executors: claude:ana with opus for the code, deepseek for texts"
+csw orchestrate --continue      # pick up the last one
+```
+
+The `/orquestar` skill it follows agrees verifiable acceptance criteria with you
+first, then works on its own branch, one small order at a time, and keeps its
+plan and log in `.orquesta/`. Codex stays sandboxed in that folder; its automatic
+reviewer decides each command that has to leave it. Persistent mode exists only
+in Codex, with a paid ChatGPT plan, and can use a lot of quota.
+
+`csw delegate` exits with 0 when done, 1 when the change failed and 3 when the
+account has run out of quota, and prints the tokens it used.
+
 ## Skills and models with other providers
 
 Claude Code loads the claude.ai account's skills only with a claude.ai login.

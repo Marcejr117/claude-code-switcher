@@ -1432,7 +1432,7 @@ def exec_claude(file, argv, environment):
     return os.execvpe(file, argv, environment)
 
 
-def run_claude(args):
+def run_claude(args, stdout=None):
     # The shell wrapper inserts -- so native Claude positional arguments remain untouched.
     explicit = bool(args and args[0] != "--" and not args[0].startswith("-"))
     profile = resolve(args[0]) if explicit else resolve(active()) if active() else None
@@ -1503,7 +1503,7 @@ def run_claude(args):
             if plugin:
                 forwarded = [f"--plugin-dir={plugin}", *forwarded]
         result = run_child([CLAUDE_BIN, "--setting-sources", "user,project,local", "--settings", str(snapshot), *forwarded],
-                           env=environment, tick=guard)
+                           env=environment, tick=guard, **({"stdout": stdout} if stdout else {}))
         if moved:
             print(f"csw: el modelo predeterminado {moved[-1]} se guardó en {profile_label(profile)}, "
                   "no en la configuración compartida.", file=sys.stderr)
@@ -1535,27 +1535,95 @@ DELEGATE_PROMPT = (
 
 def delegate(args):
     """Hand one self-contained code change to another account: a fresh headless Claude Code
-    session with no history, memory or hooks, that may only read and edit files."""
+    session with no history, memory or hooks, that may only read and edit files.
+
+    Exit status, for the orchestrator: 0 done, 1 the change failed, 3 the account has no quota left.
+    """
+    args = list(args)
+    model = []
+    if "--model" in args[:-1]:
+        index = args.index("--model")
+        model = args[index:index + 2]
+        del args[index:index + 2]
     if not args:
-        raise ValueError("Usa csw delegate <cuenta> [tarea]; sin tarea la lee de la entrada estándar")
+        raise ValueError("Usa csw delegate <cuenta> [--model <modelo>] [tarea]; sin tarea la lee de la entrada estándar")
     task = " ".join(args[1:]) or sys.stdin.read()
     if not task.strip():
         raise ValueError("Falta la tarea")
     # --bare drops CLAUDE.md, memory and hooks, but signs in only with an API key or token:
     # a Claude subscription account runs without it.
     bare = [] if provider(selected_data(resolve(args[0]))) == "Claude sub" else ["--bare"]
-    return run_claude([args[0], "--", *bare, "-p", task, "--tools", "Read,Edit,Write,Grep,Glob",
-                       "--permission-mode", "acceptEdits", "--no-session-persistence",
-                       "--append-system-prompt", DELEGATE_PROMPT])
+    with tempfile.TemporaryFile() as output:
+        status = run_claude([args[0], "--", *bare, "-p", task, "--tools", "Read,Edit,Write,Grep,Glob",
+                             "--permission-mode", "acceptEdits", "--no-session-persistence", *model,
+                             "--output-format", "json", "--append-system-prompt", DELEGATE_PROMPT], stdout=output)
+        output.seek(0)
+        raw = output.read().decode("utf-8", "replace")
+    return report_delegate(raw, status)
 
 
-def run_child(command, env, tick=None):
+def report_delegate(raw, status):
+    try:
+        data = json.loads(raw)
+        data = data[-1] if isinstance(data, list) else data
+        answer = str(data["result"]).strip()
+    except (ValueError, KeyError, TypeError, IndexError):
+        print(f"FAIL: el ejecutor no respondió (código {status}). {raw.strip()[-500:]}")
+        return 1
+    print(answer)
+    denied = sorted({str((d.get("tool_input") or {}).get("file_path") or d.get("tool_name"))
+                     for d in data.get("permission_denials") or []})
+    if denied:
+        print(f"FAIL: no pudo editar {', '.join(denied)} (carpeta protegida o fuera de la actual)")
+    models = data.get("modelUsage") or {}
+    read = sum(m.get("inputTokens", 0) + m.get("cacheCreationInputTokens", 0) for m in models.values())
+    cached = sum(m.get("cacheReadInputTokens", 0) for m in models.values())
+    written = sum(m.get("outputTokens", 0) for m in models.values())
+    print(f"[{', '.join(models) or 'modelo desconocido'} · {data.get('num_turns', '?')} turnos · "
+          f"{read} tokens leídos, {cached} de caché, {written} escritos]")
+    if data.get("is_error") and (data.get("api_error_status") == 429 or re.search(r"hit your .*limit|usage limit", answer)):
+        print("SIN CUOTA: esta cuenta no puede seguir ahora; usa otra o espera a la hora indicada")
+        return 3
+    last = answer.splitlines()[-1].strip("*` ") if answer else ""
+    return 1 if status or data.get("is_error") or denied or last.startswith("FAIL") else 0
+
+
+ORCHESTRATOR = "gpt-6.3-astra"  # the model with persistent mode, which only Codex itself can drive
+
+
+def orchestrate(args):
+    """GPT-6.3 Astra in persistent mode, in Codex CLI, directing executors through csw delegate.
+
+    --approve-for-me keeps Codex's sandbox on the current folder and has its reviewer decide
+    each command that must leave it (csw delegate needs the network), so hours pass unattended
+    without a standing exception in the user's Codex rules.
+    """
+    codex = shutil.which("codex")
+    if not codex:
+        raise ValueError("Falta Codex CLI: instálalo e inicia sesión con tu cuenta de ChatGPT (codex login)")
+    skills = Path.home() / ".agents/skills"
+    skills.mkdir(parents=True, exist_ok=True)
+    for name in ("orquestar", "delegar"):
+        if (ROOT / "skills" / name).is_dir() and not (skills / name).exists():
+            link(ROOT / "skills" / name, skills / name)
+    options = ["-m", ORCHESTRATOR, "-c", "model_reasoning_effort=persistent", "--approve-for-me"]
+    resume = args[:1] == ["--continue"]
+    task = " ".join(args[1:] if resume else args)
+    if resume:
+        command = [codex, "resume", "--last", *options,
+                   "$orquestar Sigue donde lo dejaste: lee .orquesta/PLAN.md y .orquesta/REGISTRO.md. " + task]
+    else:
+        command = [codex, *options, "$orquestar " + (task or "Pregúntame qué quiero construir y prepara el plan.")]
+    return run_child(command, env=os.environ.copy())
+
+
+def run_child(command, env, tick=None, stdout=None):
     """Wait for Claude like exec would: Ctrl-C belongs to Claude (cancel a turn).
 
     subprocess.call would kill Claude when Ctrl-C reached this launcher too.
     tick runs about once a second while Claude is open.
     """
-    child = subprocess.Popen(command, env=env)
+    child = subprocess.Popen(command, env=env, stdout=stdout)
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         while True:
@@ -1756,6 +1824,8 @@ def main(args):
         return doctor()
     elif args[0] == "run":
         return run_claude(args[1:])
+    elif args[0] == "orchestrate":
+        return orchestrate(args[1:])
     elif args[0] == "delegate":
         return delegate(args[1:])
     elif args[0] in ("open", "sessions"):

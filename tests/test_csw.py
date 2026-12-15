@@ -182,8 +182,13 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CODE_INLINE_TOOLS"], "")
 
     def test_delegate_runs_a_bare_edit_only_session_on_the_named_account(self):
-        with patch.object(csw, "run_child", return_value=0) as call:
-            self.assertEqual(csw.main(["delegate", "deepseek", "change", "this"]), 0)
+        def answer(result, **extra):
+            def run(command, env, tick=None, stdout=None):
+                stdout.write(json.dumps({"result": result, "modelUsage": {"m": {"outputTokens": 5}}, **extra}).encode())
+                return 0
+            return run
+        with patch.object(csw, "run_child", side_effect=answer("Hecho.\nOK: calc.py")) as call:
+            self.assertEqual(csw.main(["delegate", "deepseek", "--model", "deepseek-v4-pro", "change", "this"]), 0)
             external = call.call_args.args[0]
             with patch.object(csw.sys, "stdin", io.StringIO("from stdin\n")):
                 csw.main(["delegate", "claude"])
@@ -193,10 +198,35 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(external[external.index("--tools") + 1], "Read,Edit,Write,Grep,Glob")
         self.assertEqual(external[external.index("--permission-mode") + 1], "acceptEdits")
         self.assertFalse(any(a.startswith("--mcp-config") for a in external))  # no browser for an executor
+        self.assertEqual(external[external.index("--model") + 1], "deepseek-v4-pro[1m]")
+        for result, extra, status in (("FAIL: falta el tipo", {}, 1), ("OK: x", {"permission_denials": [{"tool_name": "Edit"}]}, 1),
+                                      ("You've hit your weekly limit · resets 4pm", {"is_error": True}, 3), ("OK: x", {}, 0)):
+            with self.subTest(result=result, extra=extra), patch.object(csw, "run_child", side_effect=answer(result, **extra)):
+                self.assertEqual(csw.main(["delegate", "deepseek", "x"]), status)
+        with patch.object(csw, "run_child", return_value=1):  # nothing on stdout
+            self.assertEqual(csw.main(["delegate", "deepseek", "x"]), 1)
         self.assertNotIn("--bare", native)  # a subscription login needs OAuth, which --bare never reads
         self.assertEqual(native[native.index("-p") + 1], "from stdin\n")
         with patch.object(csw.sys, "stdin", io.StringIO("  ")), self.assertRaisesRegex(ValueError, "Falta la tarea"):
             csw.main(["delegate", "deepseek"])
+
+    def test_orchestrate_opens_codex_in_persistent_mode_with_the_skills(self):
+        (csw.ROOT / "skills/orquestar").mkdir(parents=True)
+        home = csw.ROOT / "home"
+        with patch.object(csw.Path, "home", return_value=home), patch.object(csw.shutil, "which", return_value="codex"), \
+                patch.object(csw, "run_child", return_value=0) as call:
+            csw.main(["orchestrate", "una", "web"])
+            first = call.call_args.args[0]
+            csw.main(["orchestrate", "--continue"])
+            second = call.call_args.args[0]
+        self.assertEqual(first[-1], "$orquestar una web")
+        self.assertIn("model_reasoning_effort=persistent", first)
+        self.assertIn("--approve-for-me", first)
+        self.assertFalse(any("bypass" in a for a in first))
+        self.assertEqual(second[1:3], ["resume", "--last"])
+        self.assertTrue((home / ".agents/skills/orquestar").is_dir())
+        with patch.object(csw.shutil, "which", return_value=None), self.assertRaisesRegex(ValueError, "Codex CLI"):
+            csw.main(["orchestrate"])
 
     def test_init_registers_the_current_claude_login_once(self):
         root = csw.ROOT
