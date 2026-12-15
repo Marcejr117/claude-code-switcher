@@ -48,6 +48,8 @@ Si el cambio lleva textos que leerá una persona, di en la orden el idioma y que
 | Cambios mecánicos, repetitivos, textos, datos de prueba | `deepseek` |
 | Segunda opinión cuando otro se atasca | `codex` u `orcarouter` |
 
+El primer mensaje suele traer la lista de cuentas; si no, `csw.cmd list`. Si el dueño no dice quién hace qué, reparte según esta tabla, dilo en el plan y no lo preguntes. Con varias cuentas de Claude, empieza por la primera y deja la otra de reserva.
+
 Con código `3`, pasa las tareas a otra cuenta de `csw list`. Si no queda ninguna con cuota, espera hasta la hora que indica el mensaje y sigue.
 
 ## 4. Mejorar de verdad

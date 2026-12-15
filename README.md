@@ -198,7 +198,7 @@ The `/orquestar` skill it follows agrees verifiable acceptance criteria with you
 first, then works on its own branch, one small order at a time, and keeps its
 plan and log in `.orquesta/`. Codex stays sandboxed in that folder; its automatic
 reviewer decides each command that has to leave it. Persistent mode exists only
-in Codex, with a paid ChatGPT plan, and can use a lot of quota.
+in Codex 0.177.3 or newer, with a paid ChatGPT plan, and can use a lot of quota.
 
 `csw delegate` exits with 0 when done, 1 when the change failed and 3 when the
 account has run out of quota, and prints the tokens it used.

@@ -1589,6 +1589,20 @@ def report_delegate(raw, status):
 
 
 ORCHESTRATOR = "gpt-6.3-astra"  # the model with persistent mode, which only Codex itself can drive
+# Older versions accept the setting, show it, and silently work at medium effort instead.
+PERSISTENT_CODEX = (0, 177, 3)
+
+
+def executors():
+    """The accounts the orchestrator can give work to, for its first message."""
+    rows = []
+    for name in profiles():
+        try:
+            data = selected_data(ROOT / name)
+        except (OSError, ValueError):
+            continue
+        rows.append(f"{profile_label(ROOT / name)} ({provider(data)}, modelo {effective_model(data)})")
+    return "; ".join(rows)
 
 
 def orchestrate(args):
@@ -1601,6 +1615,15 @@ def orchestrate(args):
     codex = shutil.which("codex")
     if not codex:
         raise ValueError("Falta Codex CLI: instálalo e inicia sesión con tu cuenta de ChatGPT (codex login)")
+    shown = subprocess.run([codex, "--version"], capture_output=True, text=True, timeout=30).stdout
+    version = re.search(r"(\d+)\.(\d+)\.(\d+)", shown)
+    if not version or tuple(map(int, version.groups())) < PERSISTENT_CODEX:
+        raise ValueError(f"Tu Codex ({version[0] if version else 'versión desconocida'}) no tiene el modo persistente: "
+                         f"necesita la {'.'.join(map(str, PERSISTENT_CODEX))} o posterior. Actualízalo con: codex update")
+    here = Path.cwd()
+    if here in (Path.home(), Path(here.anchor)):
+        raise ValueError("Entra antes en la carpeta del proyecto (o crea una): el orquestador puede "
+                         f"modificar todo lo que haya en la carpeta actual, y ahora es {here}")
     skills = Path.home() / ".agents/skills"
     skills.mkdir(parents=True, exist_ok=True)
     for name in ("orquestar", "delegar"):
@@ -1609,11 +1632,12 @@ def orchestrate(args):
     options = ["-m", ORCHESTRATOR, "-c", "model_reasoning_effort=persistent", "--approve-for-me"]
     resume = args[:1] == ["--continue"]
     task = " ".join(args[1:] if resume else args)
+    accounts = f" Cuentas para csw delegate: {executors()}."
     if resume:
         command = [codex, "resume", "--last", *options,
-                   "$orquestar Sigue donde lo dejaste: lee .orquesta/PLAN.md y .orquesta/REGISTRO.md. " + task]
+                   "$orquestar Sigue donde lo dejaste: lee .orquesta/PLAN.md y .orquesta/REGISTRO.md. " + task + accounts]
     else:
-        command = [codex, *options, "$orquestar " + (task or "Pregúntame qué quiero construir y prepara el plan.")]
+        command = [codex, *options, "$orquestar " + (task or "Pregúntame qué quiero construir y prepara el plan.") + accounts]
     return run_child(command, env=os.environ.copy())
 
 

@@ -213,13 +213,22 @@ class ProfilesTest(unittest.TestCase):
     def test_orchestrate_opens_codex_in_persistent_mode_with_the_skills(self):
         (csw.ROOT / "skills/orquestar").mkdir(parents=True)
         home = csw.ROOT / "home"
+        home.mkdir()
+        codex = lambda version: patch.object(csw.subprocess, "run", return_value=csw.types.SimpleNamespace(stdout=f"codex-cli {version}\n"))
         with patch.object(csw.Path, "home", return_value=home), patch.object(csw.shutil, "which", return_value="codex"), \
                 patch.object(csw, "run_child", return_value=0) as call:
+            with codex("0.172.0"), self.assertRaisesRegex(ValueError, "codex update"):
+                csw.main(["orchestrate", "x"])  # it would work at medium effort without saying so
+            with codex("0.178.0"), patch.object(csw.Path, "cwd", return_value=home), self.assertRaisesRegex(ValueError, "carpeta del proyecto"):
+                csw.main(["orchestrate", "x"])
+            call.assert_not_called()
+            self.enterContext(codex("0.177.4"))
             csw.main(["orchestrate", "una", "web"])
             first = call.call_args.args[0]
             csw.main(["orchestrate", "--continue"])
             second = call.call_args.args[0]
-        self.assertEqual(first[-1], "$orquestar una web")
+        self.assertTrue(first[-1].startswith("$orquestar una web Cuentas para csw delegate: "))
+        self.assertIn("deepseek (DeepSeek, modelo", first[-1])
         self.assertIn("model_reasoning_effort=persistent", first)
         self.assertIn("--approve-for-me", first)
         self.assertFalse(any("bypass" in a for a in first))
