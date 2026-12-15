@@ -257,6 +257,14 @@ def context_label(model, target):
     return "1M" if window is not None and window >= 1000000 else f"{window // 1000}K" if window else "sin verificar"
 
 
+def refresh_codex_catalog():
+    """Have Codex CLI renew its model cache: it only does so when used, so new models never showed up."""
+    try:
+        subprocess.run(["codex", "debug", "models"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass  # no Codex CLI here: the cache, or the proxy's own list, still answers
+
+
 def codex_cli_models():
     """What the Codex CLI /model picker lists for its signed-in account, in its order.
 
@@ -299,6 +307,7 @@ def fetch_model_catalog(path, target):
                 rows.append({"model": "cursor:" + match[1], "label": match[2]})
         source = "Cursor CLI: catálogo de esta cuenta; compatibilidad del proxy no garantizada"
     elif backend == "Codex":
+        refresh_codex_catalog()
         rows = codex_cli_models()
         source = "Catálogo de Codex CLI (~/.codex): los modelos y el orden de su /model"
         if not rows:
@@ -1035,6 +1044,7 @@ def switch(value):
         if not same:
             atomic_write(ACTIVE, path.name + "\n")
         publish_chrome(provider(merged) != "Claude sub", starts_in_bypass(merged))
+        publish_skills(provider(merged) != "Claude sub")
     print(f"settings.json → {names().get(path.name, profile_label(path))} ({provider(merged)})")
     print("Los Claude abiertos lo recargan solos en unos segundos; si su modelo no es de esta cuenta, usa /model.")
     if provider(merged) != "Claude sub":
@@ -1153,23 +1163,83 @@ def native_environment(profile):
     return environment
 
 
+def link(source, destination):
+    try:
+        destination.symlink_to(source, target_is_directory=source.is_dir())
+    except OSError:
+        if os.name != "nt":
+            raise
+        # Windows without Developer Mode: junctions and hard links need no privilege.
+        # ponytail: a hard-linked file detaches if an editor replaces it instead of writing in place.
+        if source.is_dir():
+            import _winapi
+            _winapi.CreateJunction(str(source), str(destination))
+        else:
+            os.link(source, destination)
+
+
 def ensure_native_links(directory):
     for name in SHARED_RESOURCES:
         source = ROOT / name
         destination = directory / name
         if source.exists() and not destination.exists() and not destination.is_symlink():
-            try:
-                destination.symlink_to(source, target_is_directory=source.is_dir())
-            except OSError:
-                if os.name != "nt":
-                    raise
-                # Windows without Developer Mode: junctions and hard links need no privilege.
-                # ponytail: a hard-linked file detaches if an editor replaces it instead of writing in place.
-                if source.is_dir():
-                    import _winapi
-                    _winapi.CreateJunction(str(source), str(destination))
-                else:
-                    os.link(source, destination)
+            link(source, destination)
+
+
+def account_skills():
+    """The claude.ai account's skills that other providers may use (docx, pdf, pptx, xlsx...).
+
+    Claude Code keeps them in skills/synced but loads them only with a claude.ai login.
+    Only those under the Apache license count: the rest are for Anthropic's services only.
+    """
+    account = str((load_json(ROOT / ".credentials.json").get("claudeAiOauth") or {}).get("accountUuid") or "")
+    folders = sorted((ROOT / "skills/synced").glob("*"),
+                     key=lambda p: (bool(account) and p.name.endswith(account), p.stat().st_mtime))
+    found = []
+    for source in sorted(folders[-1].iterdir()) if folders else ():
+        try:
+            if "Apache License" in (source / "LICENSE.txt").read_text(encoding="utf-8"):
+                found.append(source)
+        except OSError:
+            continue  # states no license: it stays Claude-only
+    return found
+
+
+def link_skills(directory, sources):
+    """Make directory link exactly these synced skills; real folders there (the user's own) are left alone."""
+    for path in directory.iterdir():
+        try:
+            target = os.readlink(path)
+        except OSError:
+            continue
+        if Path(target).parent.parent.name == "synced":
+            path.unlink() if path.is_symlink() else path.rmdir()  # rmdir removes a junction, not its target
+    for source in sources:
+        if not (directory / source.name).exists():
+            link(source, directory / source.name)
+
+
+def publish_skills(external):
+    """For the selected account. Native Claude already has these skills, so it gets no links."""
+    if (ROOT / "skills").is_dir():
+        link_skills(ROOT / "skills", account_skills() if external else [])
+
+
+def skills_plugin():
+    """The same for one csw run session: a plugin of its own, so sessions on other accounts don't see it.
+
+    Its name gives the skills the names Claude uses (anthropic-skills:docx), which a resumed session expects.
+    """
+    sources = account_skills()
+    if not sources:
+        return None
+    directory = ROOT / "run-plugins/anthropic-skills"
+    for name in (".claude-plugin", "skills"):
+        (directory / name).mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_json(directory / ".claude-plugin/plugin.json", {
+        "name": "anthropic-skills", "version": "1.0.0", "description": "Skills of the claude.ai account, linked by csw"})
+    link_skills(directory / "skills", sources)
+    return directory
 
 
 def prepare_native_account(slug, target):
@@ -1320,18 +1390,26 @@ def add_account(backend, slug, device=None, browser=False):
     return login(f"{backend}:{slug}", device=device, browser=browser)
 
 
-def launch_claude(args):
+def launch_environment():
+    """A plain Claude launch: no provider or csw session variables inherited from this shell."""
+    environment = {k: v for k, v in os.environ.items() if not provider_key(k)}
+    for key in ("CSW_HOT_ID", "CSW_HOT_REVISION", "CSW_SHARED_DISABLED", "CLAUDE_CONFIG_DIR"):
+        environment.pop(key, None)
+    # Only for a custom directory: naming the default one makes Claude look for .claude.json
+    # inside it, losing the account, its MCP servers and the running background service.
+    if ROOT != Path.home() / ".claude":
+        environment["CLAUDE_CONFIG_DIR"] = str(ROOT)
+    return environment
+
+
+def launch_claude(args, keep_model=False):
     """Normal shell launch: user settings remain the live source of the route."""
     forwarded = args[1:] if args and args[0] == "--" else args
     if forwarded and forwarded[0] == "auth":
         return run_claude(["--", *forwarded])
-    environment = {k: v for k, v in os.environ.items() if not provider_key(k)}
-    environment["CLAUDE_CONFIG_DIR"] = str(ROOT)
-    for key in ("CSW_HOT_ID", "CSW_HOT_REVISION"):
-        environment.pop(key, None)
-    environment.pop("CSW_SHARED_DISABLED", None)
+    environment = launch_environment()
     local = bool(forwarded and forwarded[0] in LOCAL_COMMANDS)
-    if not local and not any(arg in ("--version", "-v", "--help", "-h") for arg in forwarded):
+    if not local and not keep_model and not any(arg in ("--version", "-v", "--help", "-h") for arg in forwarded):
         target = read_json(LIVE)
         model = effective_model(target)
         for index, arg in enumerate(forwarded):
@@ -1421,6 +1499,9 @@ def run_claude(args):
             # Before the user's arguments: --mcp-config takes several values and would swallow a prompt.
             chrome = chrome_server(starts_in_bypass(target, forwarded))
             forwarded = [f"--mcp-config={json.dumps({'mcpServers': {CHROME_MCP: chrome}})}", *forwarded]
+            plugin = skills_plugin()
+            if plugin:
+                forwarded = [f"--plugin-dir={plugin}", *forwarded]
         result = run_child([CLAUDE_BIN, "--setting-sources", "user,project,local", "--settings", str(snapshot), *forwarded],
                            env=environment, tick=guard)
         if moved:
@@ -1602,6 +1683,10 @@ def ui_module():
     return support_module("ui")
 
 
+def sessions_module():
+    return support_module("sessions")
+
+
 def shared_module():
     return support_module("shared")
 
@@ -1673,6 +1758,8 @@ def main(args):
         return run_claude(args[1:])
     elif args[0] == "delegate":
         return delegate(args[1:])
+    elif args[0] in ("open", "sessions"):
+        return sessions_module().main(types.SimpleNamespace(**globals()), args)
     elif args[0] == "launch":
         return launch_claude(args[1:])
     elif args[0] == "monitor":

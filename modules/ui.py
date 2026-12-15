@@ -9,6 +9,7 @@ LO DE CADA DÍA
   csw list             Tus cuentas, numeradas; > marca la seleccionada
   csw 2                Cambiar a la cuenta 2 (vale también su nombre: csw codex)
   /model               Dentro de Claude: elegir modelo de la cuenta seleccionada
+  csw open             Abrir cualquier sesión, de cualquier carpeta (o: csw open minecraft)
 
 CUENTAS
   csw add claude|codex|glm|deepseek|orcarouter|cursor <nombre>
@@ -60,6 +61,9 @@ CUENTA ACTUAL Y ARRANQUE AISLADO
   csw list --all                   También snapshots históricos
   csw active                      Ver perfil global, modelo y contexto configurado
   csw run [perfil] [-- opciones]   Abrir Claude con conexión fija e independiente
+  csw open [nombre|id] [opciones]  Abrir cualquier sesión desde cualquier carpeta; sin nombre, elegir de la lista
+                                  Si sigue en segundo plano se conecta a ella; --stop la para y la abre aquí
+  csw sessions [texto]             Listar o buscar sesiones
   csw delegate <perfil> [tarea]    Un cambio de código hecho por otra cuenta, sin contexto (skill /delegar)
   Úsalo solo si quieres que csw NO cambie la conexión de esa sesión.
   csw 2 usa el número de csw list, NO la opción 2 del menú principal.
@@ -282,6 +286,7 @@ def home(api):
             ("Guardar modelo predeterminado de una cuenta (opcional)", "model"),
             ("Mis cuentas: añadir, renovar login, renombrar o retirar", "accounts"),
             ("Ayuda rápida y ejemplos", "help"),
+            ("Abrir una sesión de Claude, de cualquier carpeta", "open"),
         ], cancel_label="Salir")
         if choice is None:
             return 0
@@ -309,5 +314,7 @@ def home(api):
                 accounts_menu(api, hot)
             elif choice == "help":
                 help_text()
+            elif choice == "open":
+                return api.main(["open"])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"No se pudo completar: {error}")

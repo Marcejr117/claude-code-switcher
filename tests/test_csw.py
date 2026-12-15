@@ -37,6 +37,10 @@ class ProfilesTest(unittest.TestCase):
         self.addCleanup(clean.stop)
         for key in ("CSW_SHARED_DISABLED", "CSW_HOT_ID", "CSW_HOT_REVISION"):
             os.environ.pop(key, None)
+        # Never run the developer's Codex CLI.
+        p = patch.object(csw, "refresh_codex_catalog")
+        p.start()
+        self.addCleanup(p.stop)
         # Service assertions describe the systemd calls; Windows has its own test below.
         p = patch.object(csw.portable_module(), "WINDOWS", False)
         p.start()
@@ -219,6 +223,33 @@ class ProfilesTest(unittest.TestCase):
             self.assertEqual(csw.init(), 0)
         self.assertIn("/login", output.call_args.args[0])
         self.assertFalse(list(csw.ROOT.glob("settings.json.CLAUDE*")))
+
+    def test_other_providers_get_the_apache_skills_of_the_account(self):
+        skills = csw.ROOT / "skills"
+        synced = skills / "synced" / "org_account-1"
+        for name, text in (("docx", "Apache License"), ("chrome-browser", "All rights reserved"), ("mine", "Apache License")):
+            (synced / name).mkdir(parents=True)
+            (synced / name / "SKILL.md").write_text(name)
+            (synced / name / "LICENSE.txt").write_text(text)
+        (synced / "deep-research").mkdir()  # states no license
+        (skills / "mine").mkdir()  # the user's own skill of that name wins
+        csw.publish_skills(True)
+        csw.publish_skills(True)
+        self.assertEqual(sorted(p.name for p in skills.iterdir()), ["docx", "mine", "synced"])
+        self.assertEqual((skills / "docx/SKILL.md").read_text(), "docx")
+        self.assertFalse((skills / "mine/SKILL.md").exists())
+        csw.publish_skills(False)
+        self.assertEqual(sorted(p.name for p in skills.iterdir()), ["mine", "synced"])
+        self.assertTrue((synced / "docx/SKILL.md").exists())  # only the link went away
+        with patch.object(csw, "run_child", return_value=0) as call:  # csw run: only that session sees them
+            csw.run_claude(["deepseek", "--", "-p", "hello"])
+            external = call.call_args.args[0]
+            csw.run_claude(["claude", "--", "-p", "hello"])
+        plugin = Path(next(a for a in external if a.startswith("--plugin-dir=")).split("=", 1)[1])
+        self.assertEqual(sorted(p.name for p in (plugin / "skills").iterdir()), ["docx", "mine"])  # namespaced: no clash
+        self.assertEqual(csw.load_json(plugin / ".claude-plugin/plugin.json")["name"], "anthropic-skills")
+        self.assertFalse(any(a.startswith("--plugin-dir") for a in call.call_args.args[0]))
+        self.assertEqual(sorted(p.name for p in skills.iterdir()), ["mine", "synced"])
 
     def test_short_names_resolve_when_unique(self):
         for name in ("CLAUDE.work", "CLAUDE.home", "GLM.work"):

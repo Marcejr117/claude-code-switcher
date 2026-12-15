@@ -110,6 +110,10 @@ csw add deepseek main          # API-key providers ask for the key, hidden
 csw add glm main
 csw add orcarouter main
 
+csw open                       # pick any Claude Code session, of any folder, and open it
+csw open velas --chrome        # or by part of its name, or its id; options go to Claude
+csw sessions [text]            # list or search them
+
 csw rename <account> <name>    # rename an account
 csw doctor                     # what each account is missing, with the fix
 csw help                       # everything else
@@ -118,6 +122,19 @@ csw help                       # everything else
 Open Claude Code as usual (`claude ...`): it uses the selected account. Inside
 it, `/model` lists that account's models with their context windows. Switching
 with `csw <n>` reaches the sessions already open within a few seconds.
+
+## Opening sessions from anywhere
+
+`csw open` finds a session in every project folder (and in isolated accounts),
+moves to the folder it belongs to and opens it on the selected account:
+
+- still running in the background: it attaches to it. If that hangs at
+  "opening", `csw open <id> --stop` stops the background copy and resumes the
+  conversation in this terminal;
+- closed: it resumes it, keeping its model, or with the selected account's one
+  when the session last ran on another provider. This also opens the sessions
+  Claude Code refuses to restart in the background ("No LLM gateway");
+- open in another terminal: it says so instead of opening it twice.
 
 ## Several Claude accounts
 
@@ -163,6 +180,18 @@ csw run orcarouter
 
 A Claude subscription account cannot use `--bare` (it signs in with OAuth), so
 as an executor it still reads your CLAUDE.md.
+
+## Skills and models with other providers
+
+Claude Code loads the claude.ai account's skills only with a claude.ai login.
+For other providers csw links the Apache-licensed ones (docx, pdf, pptx, xlsx,
+skill-creator); the rest are licensed for Anthropic's services only. `csw run`
+adds them to that session under their usual names (`anthropic-skills:docx`).
+`/investigar`, installed with csw, does web research with parallel agents on any
+provider.
+
+The Codex model list is the one of Codex CLI's `/model`. csw has Codex renew it
+(`codex debug models`), so new models appear without opening Codex.
 
 ## Subscription proxy (Codex / Cursor, optional)
 
