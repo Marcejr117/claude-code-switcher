@@ -223,12 +223,18 @@ class ProfilesTest(unittest.TestCase):
                 csw.main(["orchestrate", "x"])
             call.assert_not_called()
             self.enterContext(codex("0.177.4"))
+            with patch("builtins.input", return_value=""):  # nobody authorized: nothing starts
+                csw.main(["orchestrate", "una", "web"])
+            call.assert_not_called()
+            labels = [row.split(" ")[0] for row in csw.executors()]
+            self.enterContext(patch("builtins.input", return_value=str(labels.index("deepseek") + 1)))
             csw.main(["orchestrate", "una", "web"])
             first = call.call_args.args[0]
             csw.main(["orchestrate", "--continue"])
             second = call.call_args.args[0]
-        self.assertTrue(first[-1].startswith("$orquestar una web Cuentas para csw delegate: "))
-        self.assertIn("deepseek (DeepSeek, modelo", first[-1])
+        self.assertTrue(first[-1].startswith("$orquestar una web Autorizo expresamente"))
+        self.assertIn("a ninguna otra: deepseek (DeepSeek, modelo", first[-1])
+        self.assertNotIn("Codex, modelo", first[-1])
         self.assertIn("model_reasoning_effort=persistent", first)
         self.assertIn("--approve-for-me", first)
         self.assertFalse(any("bypass" in a for a in first))

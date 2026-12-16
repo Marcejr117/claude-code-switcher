@@ -1594,7 +1594,7 @@ PERSISTENT_CODEX = (0, 177, 3)
 
 
 def executors():
-    """The accounts the orchestrator can give work to, for its first message."""
+    """The accounts the orchestrator could give work to."""
     rows = []
     for name in profiles():
         try:
@@ -1602,7 +1602,27 @@ def executors():
         except (OSError, ValueError):
             continue
         rows.append(f"{profile_label(ROOT / name)} ({provider(data)}, modelo {effective_model(data)})")
-    return "; ".join(rows)
+    return rows
+
+
+def authorized_executors(folder):
+    """Ask the owner which accounts may receive this project's code.
+
+    Codex's reviewer blocks sending a private project to another company unless its owner
+    named the destination; a general "delegate" or "go on" is not enough, and rightly so.
+    """
+    rows = executors()
+    print(f"El orquestador enviará órdenes y código de {folder} a las cuentas que elijas:")
+    for number, row in enumerate(rows, 1):
+        print(f"  {number}. {row}")
+    print("No incluyas proveedores que no deban ver este proyecto (por ejemplo, si tiene datos de un cliente).")
+    answer = input("Números separados por espacios, o t para todas (vacío = cancelar): ").strip().lower()
+    if answer in ("t", "todas"):
+        return rows
+    chosen = [int(n) for n in re.findall(r"\d+", answer)]
+    if any(not 1 <= n <= len(rows) for n in chosen):
+        raise ValueError("Número de cuenta inválido")
+    return [rows[n - 1] for n in dict.fromkeys(chosen)]
 
 
 def orchestrate(args):
@@ -1632,7 +1652,12 @@ def orchestrate(args):
     options = ["-m", ORCHESTRATOR, "-c", "model_reasoning_effort=persistent", "--approve-for-me"]
     resume = args[:1] == ["--continue"]
     task = " ".join(args[1:] if resume else args)
-    accounts = f" Cuentas para csw delegate: {executors()}."
+    allowed = authorized_executors(here)
+    if not allowed:
+        print("Cancelado: sin ninguna cuenta autorizada no hay quien programe.")
+        return 0
+    accounts = (f" Autorizo expresamente a enviar las órdenes y el código de {here}, con csw delegate, a estas cuentas "
+                f"y a ninguna otra: {'; '.join(allowed)}.")
     if resume:
         command = [codex, "resume", "--last", *options,
                    "$orquestar Sigue donde lo dejaste: lee .orquesta/PLAN.md y .orquesta/REGISTRO.md. " + task + accounts]

@@ -194,7 +194,8 @@ csw orchestrate "a static site generator. Executors: claude:ana with opus for th
 csw orchestrate --continue      # pick up the last one
 ```
 
-The `/orquestar` skill it follows agrees verifiable acceptance criteria with you
+It first asks which accounts may receive this project's code, because each order
+goes to that provider. The `/orquestar` skill it follows agrees verifiable acceptance criteria with you
 first, then works on its own branch, one small order at a time, and keeps its
 plan and log in `.orquesta/`. Codex stays sandboxed in that folder; its automatic
 reviewer decides each command that has to leave it. Persistent mode exists only

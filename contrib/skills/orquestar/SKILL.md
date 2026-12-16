@@ -48,7 +48,7 @@ Si el cambio lleva textos que leerá una persona, di en la orden el idioma y que
 | Cambios mecánicos, repetitivos, textos, datos de prueba | `deepseek` |
 | Segunda opinión cuando otro se atasca | `codex` u `orcarouter` |
 
-El primer mensaje suele traer la lista de cuentas; si no, `csw.cmd list`. Si el dueño no dice quién hace qué, reparte según esta tabla, dilo en el plan y no lo preguntes. Con varias cuentas de Claude, empieza por la primera y deja la otra de reserva.
+El primer mensaje trae las cuentas a las que el dueño autoriza a enviar el proyecto; no uses otras. Si no las trae, enséñale `csw.cmd list` y pregúntale cuáles antes de la primera orden. Si el dueño no dice quién hace qué, reparte según esta tabla, dilo en el plan y no lo preguntes. Con varias cuentas de Claude, empieza por la primera y deja la otra de reserva.
 
 Con código `3`, pasa las tareas a otra cuenta de `csw list`. Si no queda ninguna con cuota, espera hasta la hora que indica el mensaje y sigue.
 
@@ -61,6 +61,7 @@ Cuando todo pase, haz una ronda crítica: usa el producto como lo usaría el due
 - Sin preguntar, nunca: publicar o desplegar, hacer push a `main`, gastar dinero, borrar cosas fuera del proyecto, ni enviar mensajes.
 - Nada de claves ni datos personales en una orden: viaja a otro proveedor.
 - No cambies un criterio ni una prueba para que pase. Si un criterio está mal, apúntalo y coméntaselo al dueño.
+- Si el revisor de Codex rechaza un envío, no lo repitas igual ni lo disfraces: usa otra cuenta autorizada, o explica al dueño qué se enviaría y a quién, y espera su sí.
 - Para y avisa si el mismo fallo resiste a tres ejecutores, si hace falta algo que solo tiene el dueño, o si llegas a un límite suyo.
 
 ## 6. Si te cortan
