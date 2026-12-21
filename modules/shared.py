@@ -310,6 +310,8 @@ def inherit_tool(api, payload):
 
 def hook(api, payload, environment=None):
     environment = os.environ if environment is None else environment
+    if payload.get("hook_event_name") in ("SessionStart", "UserPromptSubmit"):
+        api.ensure_router()
     if environment.get("CSW_HOT_ID") or environment.get("CSW_SHARED_DISABLED") == "1":
         return {}  # Explicitly isolated sessions retain their existing lifecycle.
     identifier = payload.get("session_id", "")

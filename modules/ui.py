@@ -12,6 +12,10 @@ LO DE CADA DÍA
   csw open             Abrir cualquier sesión, de cualquier carpeta (o: csw open minecraft)
   csw open gato --with codex      Seguir esa sesión con otra cuenta
 
+TODOS LOS MODELOS EN CUALQUIER SESIÓN
+  csw router on        /model ofrece los modelos de todas tus cuentas y cambia de
+                       proveedor sin salir de la conversación (csw router off lo deshace)
+
 CUENTAS
   csw add claude|codex|glm|deepseek|orcarouter|cursor <nombre>
                        Crear una cuenta; el login o la clave se piden una sola vez

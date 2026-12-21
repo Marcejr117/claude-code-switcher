@@ -5,10 +5,12 @@ import contextlib
 import functools
 import getpass
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -35,6 +37,8 @@ if not os.access(CLAUDE_BIN, os.X_OK):
     CLAUDE_BIN = shutil.which("claude") or "claude"
 LIVE, ACTIVE, NAMES = (ROOT / name for name in ("settings.json", ".settings-active", "settings.names"))
 DEEPSEEK_COMPAT_URL = "http://127.0.0.1:18768/deepseek"
+ROUTER_PORT = 18769
+ROUTER_UNIT = "csw-router.service"
 # Built-in account templates: what a fresh machine seeds new accounts from.
 # An existing primary profile (settings.json.GLM.bak etc.) takes precedence.
 ORCAROUTER_PROFILE = {"env": {"ANTHROPIC_BASE_URL": "https://api.orcarouter.ai", "ANTHROPIC_MODEL": "orcarouter/auto",
@@ -216,6 +220,8 @@ def prefer_supported_context(target, model_override=None):
             env[key] = preferred_context_model(env[key], target)
     selected_model = model_override or effective_model(target)
     window = documented_context(selected_model, target)
+    if backend == "Claude sub" and router_key() and router_window():
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(router_window())  # ignored for claude-* models
     if backend != "Claude sub":
         # A Claude session resumed here replays its late MCP tools as inline
         # tool_definition blocks (inline-tools beta). DeepSeek answers 422 "unknown
@@ -429,6 +435,8 @@ def normalize_model(model, target):
         raise ValueError("Esta cuenta necesita un modelo glm-*")
     elif backend == "DeepSeek" and not model.startswith("deepseek-"):
         raise ValueError("Esta cuenta necesita un modelo deepseek-*")
+    elif backend == "Claude sub" and router_key() and route_model(model):
+        return preferred_context_model(model, route_model(model)["data"])
     elif backend == "Claude sub" and model not in ("default", "best", "fable", "opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]", "opusplan") and not model.startswith("claude-"):
         raise ValueError("Esta cuenta usa modelos Claude nativos")
     return preferred_context_model(model, target)
@@ -483,7 +491,7 @@ def select_model(value, model=None):
 
 def configure_model_picker(target, path):
     if provider(target) == "Claude sub":
-        target["modelPicker"] = {"replaceBuiltInOptions": False, "options": []}
+        target["modelPicker"] = {"replaceBuiltInOptions": False, "options": router_options() if router_key() else []}
         return
     try:
         catalog = model_catalog(path, target)
@@ -505,6 +513,9 @@ def status_model(payload, environment=None):
     if model in ("opus", "sonnet", "haiku", "fable"):
         model = environment.get(f"ANTHROPIC_DEFAULT_{model.upper()}_MODEL", model)
     backend = environment.get("CSW_PROVIDER") or provider({"env": environment})
+    if router_key() and environment.get("ANTHROPIC_BASE_URL") == native_url():
+        route = route_model(model)
+        return status_label(route["provider"] if route else "Claude", route["account"] if route else "", model, payload)
     if (environment.get("ANTHROPIC_BASE_URL", "").startswith("http://127.0.0.1:")
             and environment.get("ANTHROPIC_BASE_URL") != DEEPSEEK_COMPAT_URL):
         if model.startswith(("cursor:", "cursor-plan:", "cursor-ask:")):
@@ -515,7 +526,11 @@ def status_model(payload, environment=None):
             backend = "Proxy (alias)"
     if model in ("cursor:auto", "cursor", "auto"):
         model += " (modelo final variable)"
-    label = f"{backend} · {environment.get('CSW_PROFILE', 'sesión')} · {model}"
+    return status_label(backend, environment.get("CSW_PROFILE", "sesión"), model, payload)
+
+
+def status_label(backend, account, model, payload):
+    label = " · ".join(part for part in (backend, account, model) if part)
     window = payload.get("context_window", {}).get("context_window_size")
     if isinstance(window, (int, float)) and window > 0:
         label += " · ctx " + (f"{window / 1000000:g}M" if window >= 1000000 else f"{window / 1000:g}K")
@@ -629,6 +644,8 @@ def provider(data):
         return "DeepSeek"
     if "api.orcarouter.ai" in url:
         return "OrcaRouter"
+    if url.startswith(f"http://127.0.0.1:{ROUTER_PORT}/"):
+        return "Claude sub"  # a native session whose requests the router sends to each model's account
     if url.startswith(("http://127.0.0.1:", "http://localhost:")):
         model = str(env.get("ANTHROPIC_MODEL") or data.get("model", ""))
         return "Cursor" if model.startswith(("cursor", "composer")) else "Codex"
@@ -651,6 +668,167 @@ def merge_provider(current, target):
         if key in target:
             merged[key] = copy.deepcopy(target[key])
     return merged
+
+
+def router_key():
+    """The secret first segment of the router's URL. The file exists while the router is on."""
+    path = ROOT / "router.key"
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+
+
+def native_url():
+    """Where sessions with the Claude login send their requests."""
+    key = router_key()
+    return f"http://127.0.0.1:{ROUTER_PORT}/{key}" if key else "https://api.anthropic.com"
+
+
+def other_accounts():
+    """(profile path, data, catalog) of every account that is not Claude, from the catalogs already fetched."""
+    for name in profiles():
+        try:
+            data = read_json(ROOT / name)
+            if provider(data) in ("Claude sub", "API externa"):
+                continue
+            default = re.sub(r"\[1m\]$", "", effective_model(data))
+            catalog = load_json(model_cache(ROOT / name)).get("models") or [{"model": default, "label": default}]
+            yield ROOT / name, provider_transport(data), catalog
+        except (OSError, ValueError):
+            continue
+
+
+def route_model(model):
+    """The account that serves a model, or None for Anthropic."""
+    raw = re.sub(r"\[1m\]$", "", str(model or ""))
+    if raw.startswith("claude-"):
+        return None
+    # ponytail: with two accounts of one provider the first one listed serves its models.
+    for path, data, catalog in other_accounts():
+        if {raw, raw.removesuffix("-fast")} & {row["model"] for row in catalog}:
+            return {"url": data["env"]["ANTHROPIC_BASE_URL"], "token": str(data["env"].get("ANTHROPIC_AUTH_TOKEN") or ""),
+                    "account": profile_label(path), "provider": provider(data), "data": data}
+    return None
+
+
+def revive_account(account):
+    """For the router: a local proxy that stopped is started again."""
+    try:
+        check_proxy(read_json(resolve(account)))
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def router_options():
+    """The /model rows of every other account. A catalog of hundreds adds only its default: /model has no search."""
+    rows = []
+    for _path, data, catalog in other_accounts():
+        if len(catalog) > 40:
+            default = re.sub(r"\[1m\]$", "", effective_model(data))
+            catalog = [row for row in catalog if row["model"] == default] or catalog[:1]
+        rows += model_picker(data, {"models": catalog})["options"]
+    return rows
+
+
+def router_window():
+    """Claude Code assumes 200K for models it does not know; one value serves all without the [1m] mark."""
+    return next((documented_context(catalog[0]["model"], data) for _path, data, catalog in other_accounts()
+                 if provider(data) == "Codex"), None)
+
+
+def ensure_router():
+    """Start the router if it is on but not answering (after a reboot, or if it was killed)."""
+    if not router_key() or proxy_ready(f"http://127.0.0.1:{ROUTER_PORT}"):
+        return True
+    systemctl("start", ROUTER_UNIT)
+    for _ in range(30):
+        if proxy_ready(f"http://127.0.0.1:{ROUTER_PORT}"):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def route_snapshots():
+    """Move the sessions created with csw run onto the router, so that they too can change provider."""
+    directory = ROOT / "run-settings"
+    for path in directory.glob("session-*.json"):
+        data = load_json(path)
+        if not isinstance(data.get("env"), dict) or data["env"].get("ANTHROPIC_BASE_URL") == native_url():
+            continue
+        backup = directory / "direct" / path.name  # what csw router off puts back
+        backup.parent.mkdir(mode=0o700, exist_ok=True)
+        write_json(backup, data)
+        model = effective_model(data)
+        native = {"env": {}, "model": model}
+        prefer_supported_context(native)
+        env = {key: "" if provider_key(key) and not key.startswith("CSW_") else value for key, value in data["env"].items()}
+        env.update(native["env"], ANTHROPIC_BASE_URL=native_url(), CSW_PROVIDER="Claude sub")
+        write_json(path, {**data, "env": env, "model": model, "apiKeyHelper": "",
+                          "modelPicker": {"replaceBuiltInOptions": False, "options": router_options()}})
+
+
+def publish_router_models():
+    """New models of any account reach /model everywhere. The router calls it every hour."""
+    for path, data, _ in list(other_accounts()):
+        try:
+            model_catalog(path, data)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue  # that account keeps its last list
+    picker = {"replaceBuiltInOptions": False, "options": router_options()}
+    with locked():
+        for path in (LIVE, *(ROOT / "run-settings").glob("session-*.json")):
+            data = load_json(path)
+            if (data.get("env") or {}).get("ANTHROPIC_BASE_URL") == native_url() and data.get("modelPicker") != picker:
+                write_json(path, {**data, "modelPicker": picker})
+
+
+def router(action):
+    """csw router on|off|restart|status: every model of every account in every session's /model."""
+    key_path = ROOT / "router.key"
+    if action == "on":
+        login = profile_path(claude_login())
+        if not login.is_file() or not load_json(ROOT / ".credentials.json").get("claudeAiOauth"):
+            raise ValueError("Hace falta una cuenta de Claude con sesión iniciada: csw init, o csw add claude <nombre>")
+        for path, data, _ in list(other_accounts()):
+            try:
+                model_catalog(path, data)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"csw: {profile_label(path)}: {error}", file=sys.stderr)
+        if not router_key():
+            atomic_write(key_path, secrets.token_urlsafe(24) + "\n")
+        systemctl("enable", ROUTER_UNIT)
+        if not ensure_router():
+            key_path.unlink()
+            raise ValueError("El enrutador no arranca; no se ha cambiado nada. Registro: ~/.claude/services/csw-router.service.log")
+        with contextlib.redirect_stdout(io.StringIO()):
+            switch(profile_label(login))
+        route_snapshots()
+        rows = router_options()
+        print(f"Listo: /model ofrece los modelos de Claude y {len(rows)} de tus otras cuentas, y cambia de proveedor dentro de la sesión.")
+        print("Sesiones nuevas: ya. Las abiertas: ciérralas y vuelve a abrirlas si no ves la lista nueva.")
+        print("Mientras esté activo, Claude Code desactiva Remote Control. Deshacer: csw router off")
+    elif action == "off":
+        if not router_key():
+            print("El enrutador ya estaba apagado.")
+            return
+        key_path.unlink()
+        live = read_json(LIVE)
+        if route_model(live.get("model")):
+            write_json(LIVE, {**live, "model": "default"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            switch(profile_label(ROOT / claude_login()))
+        for backup in (ROOT / "run-settings/direct").glob("session-*.json"):
+            os.replace(backup, ROOT / "run-settings" / backup.name)
+        systemctl("disable", "--now", ROUTER_UNIT)
+        print("Enrutador apagado: cada sesión vuelve a hablar directamente con su proveedor.")
+    elif action == "restart":
+        systemctl("stop", ROUTER_UNIT)
+        print("Enrutador reiniciado." if ensure_router() and router_key() else "El enrutador está apagado: csw router on")
+    elif action == "status":
+        state = "apagado (csw router on)" if not router_key() else \
+            "activo" if proxy_ready(f"http://127.0.0.1:{ROUTER_PORT}") else "encendido, pero no responde (csw router restart)"
+        print("Enrutador: " + state)
+    else:
+        raise ValueError("Usa csw router on, off, restart o status")
 
 
 def proxy_ready(url="http://127.0.0.1:18765"):
@@ -1027,8 +1205,11 @@ def reloadable_settings(current, target, path):
         if not (store.get("accessToken") or store.get("refreshToken")):
             raise ValueError("Falta el login de Claude: ejecuta claude y usa /login")
         target = provider_transport(target)
-        for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "ANTHROPIC_BASE_URL"):
+        for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "ANTHROPIC_BASE_URL",
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS"):
             target.get("env", {}).pop(key, None)  # republishing the active profile starts from live settings
+        if router_key():
+            target.setdefault("env", {})["ANTHROPIC_BASE_URL"] = native_url()
     else:
         target = provider_transport(target)
     target["model"] = effective_model(target)
@@ -1049,8 +1230,21 @@ def reloadable_settings(current, target, path):
     return merged
 
 
+def default_model(path):
+    """With the router on, choosing another provider's account means choosing its model."""
+    data = read_json(path)
+    check_proxy(data)
+    model = preferred_context_model(effective_model(data), data)
+    with locked():
+        write_json(LIVE, {**read_json(LIVE), "model": model})
+    print(f"Las sesiones nuevas arrancan con {model} ({profile_label(path)}).")
+    print("En una sesión abierta, elígelo con /model.")
+
+
 def switch(value):
     path = resolve(value)
+    if router_key() and provider(read_json(path)) != "Claude sub":
+        return default_model(path)
     with locked():
         current = read_json(LIVE)
         same = path.name == active()
@@ -1170,6 +1364,7 @@ def doctor():
         print(f"{'!!' if fix else 'ok'}  {label:<{width}}  {backend:<10} {fix or state}")
     if not entries:
         print("Sin cuentas. Crea una: csw add glm|deepseek|orcarouter|claude|codex|cursor <nombre>")
+    router("status")
     print("Comprobación local; no verifica cuota ni una respuesta del proveedor.")
     return 1 if problems else 0
 
@@ -1468,6 +1663,11 @@ def run_claude(args, stdout=None):
     current = read_json(LIVE)
     target = merge_provider(current, selected_data(profile)) if explicit else current
     target = provider_transport(target)
+    if router_key() and provider(target) != "Claude sub" and "--bare" not in forwarded:
+        # A native session that starts on that account's model; --bare never reads the Claude login.
+        if not (forwarded and forwarded[0] in LOCAL_COMMANDS):
+            check_proxy(target)
+        target = merge_provider(current, {"env": {}, "model": preferred_context_model(effective_model(target), target)})
     if provider(target) == "Claude sub":
         # Isolated native sessions own their canonical login store and renewal.
         for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES"):
@@ -1793,7 +1993,7 @@ def launch_overlay(target, inherited):
     env = {key: "" for key in keys}
     env.update({key: value for key, value in target.get("env", {}).items() if provider_key(key)})
     if provider(target) == "Claude sub":
-        env["ANTHROPIC_BASE_URL"] = "https://api.anthropic.com"
+        env["ANTHROPIC_BASE_URL"] = native_url()
     overlay = {"env": env}
     for key in (*PROVIDER_FIELDS, "modelPicker"):
         if key in target:
@@ -1903,6 +2103,8 @@ def main(args):
         return orchestrate(args[1:])
     elif args[0] == "delegate":
         return delegate(args[1:])
+    elif args[0] == "router" and len(args) <= 2:
+        router(args[1] if len(args) == 2 else "status")
     elif args[0] in ("open", "sessions"):
         return sessions_module().main(types.SimpleNamespace(**globals()), args)
     elif args[0] == "launch":

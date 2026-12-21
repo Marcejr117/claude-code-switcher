@@ -163,6 +163,8 @@ def _service_command(unit, config_root):
     if unit == "csw-deepseek-compat.service":
         module = Path(__file__).resolve().parent / "deepseek_compat.py"
         return [sys.executable, str(module)], {}
+    if unit == "csw-router.service":
+        return [sys.executable, str(Path(__file__).resolve().parent / "router.py")], {}
     if unit == "claude-code-proxy.service":
         return ["claude-code-proxy", "serve", "--no-monitor"], {"CCP_CONFIG_DIR": str(config_root)}
     if unit.startswith("claude-code-proxy@") and unit.endswith(".service"):

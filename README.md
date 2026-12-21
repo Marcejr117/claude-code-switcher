@@ -124,6 +124,32 @@ Open Claude Code as usual (`claude ...`): it uses the selected account. Inside
 it, `/model` lists that account's models with their context windows. Switching
 with `csw <n>` reaches the sessions already open within a few seconds.
 
+## Any model in any session
+
+```sh
+csw router on      # /model lists the models of every account you added
+csw router off     # back to one provider per session
+```
+
+With the router on, `/model` inside any session switches between Claude, GPT,
+DeepSeek and the rest without leaving the conversation, and new sessions, old
+ones and background ones behave the same. The session stays a native Claude Code
+one, signed in with your claude.ai account, so Claude in Chrome, connectors and
+skills keep working whatever model answers. Agents can use another provider than
+their parent: a GPT session can launch an Opus agent, and an agent definition may
+name `gpt-6.3-astra`.
+
+It is a small local service (127.0.0.1 only, behind a random path). Requests for
+Claude models are passed to Anthropic byte for byte with your own login; the
+others go to their account with its own key, never with your Claude login, and
+rewritten to the plain Messages API. New models show up within the hour.
+
+- Needs a Claude account signed in, also when another provider answers.
+- Claude Code turns Remote Control off while a gateway is set.
+- With two accounts of one provider, the first one listed serves its models.
+- A catalog of hundreds (OrcaRouter) only adds its default to the list; type
+  `/model <id>` for the others.
+
 ## Opening sessions from anywhere
 
 `csw open` finds a session in every project folder (and in isolated accounts),
