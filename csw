@@ -381,7 +381,37 @@ def model_catalog(path, target, refresh=False):
         raise
     cache.parent.mkdir(mode=0o700, exist_ok=True)
     write_json(cache, catalog)
+    refresh_run_pickers(target, catalog)
     return catalog
+
+
+def refresh_run_pickers(target, catalog):
+    """Bring the new catalog to the sessions already created with csw run.
+
+    Claude Code relaunches them with the settings file saved back then, whose model list
+    was a copy: models published later never showed up in their /model.
+    """
+    route = lambda data: tuple(str(data.get("env", {}).get(key) or "") for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"))
+    routes = {route(target), route(provider_transport(target))}
+    for snapshot in (ROOT / "run-settings").glob("session-*.json"):
+        data = load_json(snapshot)
+        if not isinstance(data.get("env"), dict) or route(data) not in routes:
+            continue
+        picker = model_picker(data, catalog)
+        if data.get("modelPicker") != picker:
+            try:
+                write_json(snapshot, {**data, "modelPicker": picker})
+            except OSError:
+                continue  # held by a running Claude on Windows: the next renewal gets it
+
+
+def model_picker(target, catalog):
+    backend = provider(target)
+    return {"replaceBuiltInOptions": True, "options": [
+        {"model": preferred_context_model(row["model"], target), "label": f"{backend} · {row['label']}",
+         "description": f"{row['model']} · contexto {context_label(row['model'], target)}"}
+        for row in catalog["models"]
+    ]}
 
 
 def normalize_model(model, target):
@@ -461,11 +491,7 @@ def configure_model_picker(target, path):
         print("csw: catálogo no disponible; se conservan los modelos configurados", file=sys.stderr)
         catalog = {"models": [{"model": effective_model(target), "label": effective_model(target)}]}
     backend = provider(target)
-    target["modelPicker"] = {"replaceBuiltInOptions": True, "options": [
-        {"model": preferred_context_model(row["model"], target), "label": f"{backend} · {row['label']}",
-         "description": f"{row['model']} · contexto {context_label(row['model'], target)}"}
-        for row in catalog["models"]
-    ]}
+    target["modelPicker"] = model_picker(target, catalog)
     for family in ("OPUS", "SONNET", "HAIKU", "FABLE"):
         key = f"ANTHROPIC_DEFAULT_{family}_MODEL"
         if key in target.get("env", {}):

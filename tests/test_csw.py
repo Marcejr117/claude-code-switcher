@@ -634,6 +634,22 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(before, csw.LIVE.read_bytes())
         self.assertTrue(seen["snapshot"].exists())  # background sessions relaunch with it
 
+    def test_a_renewed_catalog_reaches_sessions_created_before_it(self):
+        directory = csw.ROOT / "run-settings"
+        directory.mkdir()
+        old = {"replaceBuiltInOptions": True, "options": [{"model": "gpt-5.6-sol"}]}
+        csw.write_json(directory / "session-codex.json", {**self.proxy, "modelPicker": old})
+        csw.write_json(directory / "session-other.json", {**self.direct, "modelPicker": old})
+        csw.write_json(directory / "session-claude.json", {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}, "modelPicker": {"options": []}})
+        others = [(directory / name).read_bytes() for name in ("session-other.json", "session-claude.json")]
+        catalog = {"source": "x", "fetched_at": 0, "models": [{"model": m, "label": m} for m in ("gpt-new", "gpt-5.6-sol")]}
+        with patch.object(csw, "fetch_model_catalog", return_value=catalog):
+            csw.model_catalog(csw.resolve("codex"), self.proxy, refresh=True)
+        data = csw.read_json(directory / "session-codex.json")
+        self.assertEqual([o["model"] for o in data["modelPicker"]["options"]], ["gpt-new", "gpt-5.6-sol"])
+        self.assertEqual((data["env"], data["model"]), (self.proxy["env"], self.proxy["model"]))  # nothing else moves
+        self.assertEqual(others, [(directory / name).read_bytes() for name in ("session-other.json", "session-claude.json")])
+
     def test_old_run_snapshots_are_pruned_unless_a_background_session_uses_them(self):
         directory = csw.ROOT / "run-settings"
         directory.mkdir()
