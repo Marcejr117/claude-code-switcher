@@ -137,11 +137,11 @@ def choose(api, query):
         print("No hay ninguna así." if not found else f"Coinciden {len(found)}; afina o usa su número.")
 
 
-def adopt(api, row):
-    """Bring a session of an isolated account into the main store, where the selected account resumes it."""
-    if row["store"] == api.ROOT:
+def adopt(api, row, store):
+    """Bring a session into the store of the account that will resume it (isolated accounts have their own)."""
+    if row["store"] == store:
         return
-    target = api.ROOT / "projects" / row["path"].parent.name / row["path"].name
+    target = store / "projects" / row["path"].parent.name / row["path"].name
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if target.exists():
         target.replace(target.with_name(target.name + ".anterior"))
@@ -151,9 +151,37 @@ def adopt(api, row):
         shutil.copytree(extras, target.with_suffix(""), dirs_exist_ok=True)
 
 
+def open_with(api, row, path, extra):
+    """Resume a session on a given account, whatever is selected and whichever it last ran on.
+
+    From the session list Claude Code refuses this ("No LLM gateway"): a background session is
+    tied to the provider of the settings it was created with.
+    """
+    label = api.profile_label(path)
+    print(f"Abriendo «{row['title']}» en {Path.cwd()} con {label}")
+    if not any(arg == "--model" or arg.startswith("--model=") for arg in extra):
+        target = api.selected_data(path)
+        api.configure_model_picker(target, path)
+        offered = api.shared_module().catalog(target)
+        allowed = lambda model: api.hot_module().model_allowed(api, model, target, offered)
+        default = api.effective_model(target)
+        model = next((m for m in (row["model"], default) if m and allowed(m)), offered[0]["model"] if offered else default)
+        if model != row["model"]:
+            print(f"Usaba {row['model']}; sigue con {model}." if row["model"] else f"Modelo: {model}.")
+        extra = ["--model", model, *extra]
+    return api.run_claude([label, "--", "--resume", row["id"], *extra])
+
+
 def open_session(api, args):
     stop = "--stop" in args
     args = [arg for arg in args if arg != "--stop"]
+    account = None
+    if "--with" in args:
+        index = args.index("--with")
+        if index + 1 >= len(args):
+            raise ValueError("Indica la cuenta: csw open <sesión> --with <cuenta>")
+        account = api.resolve(args[index + 1])
+        del args[index:index + 2]
     split = next((i for i, arg in enumerate(args) if arg.startswith("-")), len(args))
     query, extra = " ".join(args[:split]), [arg for arg in args[split:] if arg != "--"]
     row = choose(api, query)
@@ -168,15 +196,20 @@ def open_session(api, args):
         environment = api.launch_environment()
         if record["store"] != api.ROOT:
             environment["CLAUDE_CONFIG_DIR"] = str(record["store"])
+        if account and not stop:
+            raise ValueError(f"«{row['title']}» está abierta en segundo plano con la cuenta con la que arrancó. "
+                             "Añade --stop para pararla y abrirla aquí con la otra")
         if not stop:
             print(f"«{row['title']}» sigue en segundo plano: me conecto a ella. "
                   f"Si no termina de abrir: csw open {row['id'][:8]} --stop")
             return api.exec_claude(api.CLAUDE_BIN, [api.CLAUDE_BIN, "attach", short], environment)
         if subprocess.call([api.CLAUDE_BIN, "stop", short], env=environment):
             raise ValueError("No se pudo parar la sesión en segundo plano; no se abre para no duplicarla")
-    adopt(api, row)
     home = folder(row)
+    adopt(api, row, api.claude_store(account) if account else api.ROOT)
     os.chdir(home)
+    if account:
+        return open_with(api, row, account, extra)
     settings = api.read_json(api.LIVE)
     known = api.hot_module().model_allowed(api, row["model"], settings, api.shared_module().catalog(settings))
     print(f"Abriendo «{row['title']}» en {home}")

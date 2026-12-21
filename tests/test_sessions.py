@@ -74,6 +74,31 @@ class SessionsTest(unittest.TestCase):
             self.open("velas")
         self.assertIn("--fork-session", self.open("velas", "--fork-session"))
 
+    def test_opens_on_another_account_with_a_model_it_has(self):
+        def opened(*args):
+            with patch.object(csw, "run_claude", return_value=0) as run, patch("builtins.print"):
+                csw.main(["open", *args])
+            return run.call_args.args[0]
+        self.assertEqual(opened("velas", "--with", "codex", "--chrome"),
+                         ["codex", "--", "--resume", ONE, "--model", "gpt-5.6-sol", "--chrome"])
+        self.assertEqual(Path.cwd().resolve(), self.work.resolve())
+        profile = csw.read_json(csw.resolve("codex"))  # a default model the account no longer has
+        csw.write_json(csw.resolve("codex"), {**profile, "model": "gpt-gone", "env": {**profile["env"], "ANTHROPIC_MODEL": "gpt-gone"}})
+        self.assertIn("gpt-5.6-sol", opened("velas", "--with", "codex"))
+        self.assertEqual(opened("velas", "--with", "claude")[-1], "claude-opus-5-5")  # its own model stays
+        self.assertEqual(opened("velas", "--with", "codex", "--model", "gpt-x")[-2:], ["--model", "gpt-x"])
+        self.running(ONE, "bg")
+        with self.assertRaisesRegex(ValueError, "--stop"):
+            opened("velas", "--with", "codex")
+        with self.assertRaisesRegex(ValueError, "Indica la cuenta"):
+            opened("velas", "--with")
+
+    def test_opening_on_an_isolated_account_brings_the_session_to_its_store(self):
+        csw.write_json(csw.ROOT / "settings.json.CLAUDE.work.bak", self.native)
+        with patch.object(csw, "run_claude", return_value=0), patch("builtins.print"):
+            csw.main(["open", "velas", "--with", "claude:work"])
+        self.assertEqual(len(list((csw.ROOT / "accounts/claude/work/projects").glob(f"*/{ONE}.jsonl"))), 1)
+
     def test_a_reused_pid_does_not_count_as_running(self):
         self.running(ONE, "bg")
         record = csw.read_json(csw.ROOT / "sessions/1.json")

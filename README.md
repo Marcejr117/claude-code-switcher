@@ -112,6 +112,7 @@ csw add orcarouter main
 
 csw open                       # pick any Claude Code session, of any folder, and open it
 csw open velas --chrome        # or by part of its name, or its id; options go to Claude
+csw open velas --with codex    # go on with it on another account
 csw sessions [text]            # list or search them
 
 csw rename <account> <name>    # rename an account
@@ -135,6 +136,11 @@ moves to the folder it belongs to and opens it on the selected account:
   when the session last ran on another provider. This also opens the sessions
   Claude Code refuses to restart in the background ("No LLM gateway");
 - open in another terminal: it says so instead of opening it twice.
+
+`--with <account>` resumes it on that account and leaves the selected one alone.
+Opening it from the session list of a `csw run` on another provider does not
+work: Claude Code ties a background session to the provider it was created with
+and stops with "No LLM gateway".
 
 ## Several Claude accounts
 

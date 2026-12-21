@@ -10,6 +10,7 @@ LO DE CADA DÍA
   csw 2                Cambiar a la cuenta 2 (vale también su nombre: csw codex)
   /model               Dentro de Claude: elegir modelo de la cuenta seleccionada
   csw open             Abrir cualquier sesión, de cualquier carpeta (o: csw open minecraft)
+  csw open gato --with codex      Seguir esa sesión con otra cuenta
 
 CUENTAS
   csw add claude|codex|glm|deepseek|orcarouter|cursor <nombre>
@@ -63,6 +64,7 @@ CUENTA ACTUAL Y ARRANQUE AISLADO
   csw run [perfil] [-- opciones]   Abrir Claude con conexión fija e independiente
   csw open [nombre|id] [opciones]  Abrir cualquier sesión desde cualquier carpeta; sin nombre, elegir de la lista
                                   Si sigue en segundo plano se conecta a ella; --stop la para y la abre aquí
+                                  --with <cuenta>: abrirla con esa cuenta, p. ej. csw open gato --with codex
   csw sessions [texto]             Listar o buscar sesiones
   csw delegate <perfil> [--model <id>] [tarea]
                                   Un cambio de código hecho por otra cuenta, sin contexto (skill /delegar)
