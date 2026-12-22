@@ -870,6 +870,11 @@ def authenticated(backend, environment=None):
 
 def check_proxy(target):
     target = provider_transport(target)
+    if provider(target) == "Claude sub":
+        # With the router on its URL is local too, but it is not an account's proxy.
+        if not ensure_router():
+            raise ValueError("El enrutador no responde: csw router restart (o csw router off para prescindir de él)")
+        return
     if target.get("env", {}).get("ANTHROPIC_BASE_URL") == DEEPSEEK_COMPAT_URL:
         if not proxy_ready(DEEPSEEK_COMPAT_URL):
             systemctl("start", "csw-deepseek-compat.service", check=True)

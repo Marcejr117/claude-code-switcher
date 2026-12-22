@@ -128,7 +128,7 @@ class RoutedSessionsTest(unittest.TestCase):
         self.calls = []
         self.enterContext(patch.object(csw, "systemctl", side_effect=lambda *a, **k: self.calls.append(a)))
         self.enterContext(patch.object(csw, "proxy_ready", return_value=True))
-        self.enterContext(patch.object(csw, "check_proxy"))
+        self.enterContext(patch.object(csw, "authenticated", return_value=True))  # check_proxy itself is real
         self.enterContext(patch("builtins.print"))
         directory = csw.ROOT / "run-settings"
         directory.mkdir()
@@ -187,6 +187,18 @@ class RoutedSessionsTest(unittest.TestCase):
         self.assertFalse(any(a.startswith("--mcp-config") for a in command))  # the built-in browser is on
         _, data = settings("deepseek", "--", "--bare", "-p", "x")
         self.assertEqual(data["env"]["ANTHROPIC_AUTH_TOKEN"], "test-deepseek-key")
+
+    def test_claude_account_keeps_working_with_the_router_on(self):
+        csw.main(["router", "on"])
+        csw.main(["router", "on"])  # again, now from a live configuration that points to the router
+        csw.switch("claude")
+        with patch.object(csw, "run_child", return_value=0) as call:
+            self.assertEqual(csw.run_claude(["claude", "--chrome"]), 0)
+        self.assertEqual(call.call_args.args[0][-1], "--chrome")
+        with patch.object(csw.subprocess, "call", return_value=0):
+            self.assertEqual(csw.main(["login", "claude"]), 0)
+        with patch.object(csw, "ensure_router", return_value=False), self.assertRaisesRegex(ValueError, "router restart"):
+            csw.run_claude(["claude"])
 
     def test_a_router_that_does_not_start_changes_nothing(self):
         before = csw.LIVE.read_bytes()
