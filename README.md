@@ -242,8 +242,6 @@ Claude Code loads the claude.ai account's skills only with a claude.ai login.
 For other providers csw links the Apache-licensed ones (docx, pdf, pptx, xlsx,
 skill-creator); the rest are licensed for Anthropic's services only. `csw run`
 adds them to that session under their usual names (`anthropic-skills:docx`).
-`/investigar`, installed with csw, does web research with parallel agents on any
-provider.
 
 The Codex model list is the one of Codex CLI's `/model`. csw has Codex renew it
 (`codex debug models`), so new models appear without opening Codex.
