@@ -845,7 +845,7 @@ class WindowsServiceTest(unittest.TestCase):
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="csw-svc-", ignore_cleanup_errors=True)
-        self.addCleanup(temporary.cleanup)
+        self.addCleanup(self.remove, temporary)
         self.root = Path(temporary.name)
         shutil.copy(Path(CSW_PATH).parent / "modules/portable.py", self.root)
         (self.root / "router.py").write_text("import time; time.sleep(60)")  # not the real one
@@ -855,6 +855,12 @@ class WindowsServiceTest(unittest.TestCase):
         self.portable.RUN_KEY = self.KEY  # never this machine's real logon entries
         self.addCleanup(self.delete_key)
         self.addCleanup(self.service, "stop")
+
+    def remove(self, temporary):
+        deadline = time.time() + 5  # Windows lets go of the log a moment after the process ends
+        while self.root.exists() and time.time() < deadline:
+            temporary.cleanup()
+            time.sleep(0.05)
 
     def delete_key(self):
         import winreg
