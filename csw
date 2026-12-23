@@ -1058,8 +1058,8 @@ def restore_account(identifier):
 
 # --- sessions ------------------------------------------------------------------------------------
 
-def with_model(args, account=None, start=None):
-    """--model as Claude Code needs it, or the one to start with if the command line has none."""
+def with_model(args, account, start):
+    """--model as Claude Code needs it, or the one start() gives if the command line has none."""
     args = list(args)
     for index, argument in enumerate(args):
         if argument == "--model" and index + 1 < len(args):
@@ -1068,7 +1068,8 @@ def with_model(args, account=None, start=None):
         if argument.startswith("--model="):
             args[index] = "--model=" + normalize_model(argument.split("=", 1)[1], account)
             return args
-    return ["--model", start, *args] if start else args
+    model = start()
+    return ["--model", model, *args] if model else args
 
 
 def with_variables(args, variables):
@@ -1101,13 +1102,14 @@ def run_claude(args, stdout=None):
             if foreign or router_key():
                 require_router()
                 environment.update(router_variables())
-            start = None
             if foreign:
                 check_proxy(path)
-            if {"--resume", "-r", "--continue", "-c"} & set(rest):
-                start = sessions_module().model_for(api(), rest, path if named else None)
-            elif foreign or named and not is_claude(load_json(LIVE).get("model")):
-                start = starting_model(path)  # the default model belongs to another account
+
+            def start():
+                if {"--resume", "-r", "--continue", "-c"} & set(rest):
+                    return sessions_module().model_for(api(), rest, path if named else None)
+                if foreign or named and not is_claude(load_json(LIVE).get("model")):
+                    return starting_model(path)  # the default model belongs to another account
             rest = with_model(rest, path if foreign else None, start)
             if foreign and "--bare" in rest:
                 # --bare never reads the Claude login. This is no secret: it tells the router which account pays.

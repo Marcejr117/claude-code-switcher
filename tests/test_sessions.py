@@ -88,6 +88,9 @@ class SessionsTest(test_csw.Accounts):
                 self.assertEqual(self.opened("run", account, "--chrome", "--resume", session)[0], [*model, "--chrome", "--resume", session])
         self.assertEqual(self.opened("run", "codex", "--continue")[0], ["--model", "gpt-7", "--continue"])  # unknown: at least that account
         self.assertEqual(self.opened("run", "claude:main", "-c")[0], ["-c"])
+        with patch.object(csw, "run_child", return_value=0):  # it only talks of the model when it is the one to choose it
+            self.assertIn("La sesión usaba gpt-6; sigue con opus", self.csw("run", "claude:main", "--resume", TWO)[1])
+            self.assertEqual(self.csw("run", "claude:main", "--resume", TWO, "--model", "sonnet"), (0, ""))
 
     def test_the_last_model_is_found_behind_what_claude_saves_after_it(self):
         path = next(csw.ROOT.glob(f"projects/*/{TWO}.jsonl"))
