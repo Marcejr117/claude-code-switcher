@@ -449,7 +449,8 @@ def route_model(model, account=None, preferred=None):
     if path is None:
         return None
     env = read_json(path).get("env", {})
-    route = {"url": PROVIDERS[provider(path)][0] or env["ANTHROPIC_BASE_URL"], "token": str(env.get("ANTHROPIC_AUTH_TOKEN") or ""), "account": profile_label(path)}
+    route = {"url": PROVIDERS[provider(path)][0] or env["ANTHROPIC_BASE_URL"],
+             "token": str(env.get("ANTHROPIC_AUTH_TOKEN") or ""), "account": profile_label(path)}
     if account and bare_model(model).startswith("claude-"):
         route["model"] = bare_model(starting_model(path))  # a small request of Claude Code itself
     return route

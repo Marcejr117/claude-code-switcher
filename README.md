@@ -85,6 +85,7 @@ has (`codex`, `personal`).
 | Claude accounts not in use: their login | `~/.claude/accounts/claude/<name>/` |
 | Codex and Cursor accounts: their login | `~/.config/claude-code-proxy/accounts/<provider>-<name>/` |
 | Removed accounts, until you delete them | `~/.claude/removed-accounts/` |
+| Which Claude account is in use, and locks | `~/.claude/.claude-login`, `~/.claude/.csw.lock`, `~/.claude/account-locks/` |
 | Two skills | `~/.claude/skills/delegar`, `~/.claude/skills/orquestar` |
 
 In your `settings.json` csw writes the model new sessions start with, when you choose an account, and besides
@@ -95,7 +96,11 @@ down (`csw hook`). Everything else in that file is yours and stays as it is.
 Not part of csw: Claude Code, the Claude extension for Chrome, Codex CLI, claude-code-proxy, and any other
 skill or hook you have.
 
-To remove it: `csw router off`, then delete what the table lists.
+If `settings.json` already pointed to another provider, csw keeps a copy of it in
+`~/.claude/settings.json.antes-de-csw`.
+
+To remove it: `csw remove` your Codex and Cursor accounts and `csw router off`, which stop their services,
+then delete what the table lists. Claude Code stays signed in with the account in use.
 
 ## How it works
 
@@ -118,7 +123,8 @@ It turns on with the first account that needs it and starts with the computer. N
 
 **Several Claude accounts.** `csw claude:work` makes that account *the* login of Claude Code: open sessions,
 the IDE extension, Chrome and the connectors move to it, with no second `/login`. `csw run claude:work`
-opens one session on it and leaves the others where they are.
+opens one session on it and leaves the others where they are: with its own login and history, a copy of
+your settings renewed each time, and the same skills, agents and plugins.
 
 **Scripts.** `csw run deepseek -- --bare -p "…"` runs Claude Code without your login, hooks or memory;
 that session can only reach the account it names.
