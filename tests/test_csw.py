@@ -259,10 +259,9 @@ class RouterTest(Accounts):
         self.assertIn("antes-de-csw", self.csw("router", "on")[1])
         self.assertNotIn("my-key", csw.LIVE.read_text())
         copied = csw.ROOT / "settings.json.antes-de-csw"
-        self.assertEqual(csw.load_json(copied), mine)
-        self.csw("router", "off")
-        self.assertNotIn("antes-de-csw", self.csw("router", "on")[1])
-        self.assertEqual(csw.load_json(copied), mine)
+        for change in ("on", "off", "on"):  # there is nothing of the user's in it any more
+            self.assertNotIn("antes-de-csw", self.csw("router", change)[1])
+            self.assertEqual(csw.load_json(copied), mine)
 
     def test_each_model_goes_to_its_account(self):
         self.assertEqual(csw.route_model("deepseek-flash[1m]"), {
@@ -832,7 +831,7 @@ class StatusLineTest(Accounts):
 
 @unittest.skipUnless(os.name == "nt", "Windows has no systemd: csw keeps the services itself")
 class WindowsServiceTest(unittest.TestCase):
-    UNIT, KEY = "csw-router.service", r"Software\csw-test-run"
+    UNIT, KEY = "csw-router.service", rf"Software\csw-test-run-{os.getpid()}"
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="csw-svc-", ignore_cleanup_errors=True)
