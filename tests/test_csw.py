@@ -236,6 +236,7 @@ class ProfilesTest(unittest.TestCase):
         self.assertIn("a ninguna otra: deepseek (DeepSeek, modelo", first[-1])
         self.assertNotIn("Codex, modelo", first[-1])
         self.assertIn("model_reasoning_effort=persistent", first)
+        self.assertIn("daybreak=false", first)  # the user may have it on for other models
         self.assertIn("--approve-for-me", first)
         self.assertFalse(any("bypass" in a for a in first))
         self.assertEqual(second[1:3], ["resume", "--last"])

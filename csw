@@ -1880,7 +1880,8 @@ def orchestrate(args):
     for name in ("orquestar", "delegar"):
         if (ROOT / "skills" / name).is_dir() and not (skills / name).exists():
             link(ROOT / "skills" / name, skills / name)
-    options = ["-m", ORCHESTRATOR, "-c", "model_reasoning_effort=persistent", "--approve-for-me"]
+    # That model has no Daybreak, and refuses to start when the user's config.toml turns it on.
+    options = ["-m", ORCHESTRATOR, "-c", "model_reasoning_effort=persistent", "-c", "daybreak=false", "--approve-for-me"]
     resume = args[:1] == ["--continue"]
     task = " ".join(args[1:] if resume else args)
     allowed = authorized_executors(here)
