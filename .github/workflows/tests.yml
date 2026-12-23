@@ -1,0 +1,42 @@
+name: Tests
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions: {contents: read}
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix: {os: [ubuntu-latest, windows-latest]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.11"}  # the oldest one csw supports
+      - run: python -W ignore -m unittest test_csw test_router test_sessions test_ui
+        working-directory: tests
+      - name: Install it over a settings.json with a key, and run the router
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ "$RUNNER_OS" = Linux ]; then sudo loginctl enable-linger "$USER"; export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi
+          install() { if [ "$RUNNER_OS" = Linux ]; then ./install.sh; else powershell -ExecutionPolicy Bypass -File ./install.ps1; fi; }
+          mkdir -p ~/.claude
+          echo '{"claudeAiOauth": {"accessToken": "made-up", "refreshToken": "made-up"}}' > ~/.claude/.credentials.json
+          echo '{"env": {"ANTHROPIC_API_KEY": "mine"}}' > ~/.claude/settings.json
+          install
+          csw router on
+          grep mine ~/.claude/settings.json.antes-de-csw
+          csw router restart
+          install
+          csw router | grep -w activo
+          if [ "$RUNNER_OS" = Linux ]; then
+            systemctl --user is-active csw-router.service
+            systemctl --user is-enabled csw-router.service
+            systemctl --user kill --signal=KILL csw-router.service
+            echo '{}' | csw hook
+            csw router | grep -w activo
+          fi
+          csw router off
+          csw router | grep -w apagado

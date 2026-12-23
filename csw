@@ -1,15 +1,23 @@
 #!/usr/bin/python3
-"""Switch Claude Code providers while preserving shared configuration."""
-import copy
+"""csw: all your accounts and their models in Claude Code.
+
+A session always runs on a Claude login. With accounts of other providers, a local router
+(modules/router.py) stands at Anthropic's address and sends each request to the account that
+has the model: /model offers them all and changes provider inside a session.
+"""
 import contextlib
-import fcntl
+import copy
+import functools
 import getpass
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -19,441 +27,83 @@ import tomllib
 import types
 import urllib.request
 
+if os.name == "nt":
+    # Pipes default to the ANSI code page, and what goes through csw has accents: orders, hooks, messages.
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if _stream and (_stream.encoding or "").lower() != "utf-8":
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = Path(os.environ.get("CSW_CONFIG_DIR", Path.home() / ".claude"))
+LIVE = ROOT / "settings.json"
 CONFIG_ROOT = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-code-proxy"
-CODEX_NATIVE_CONFIG = Path.home() / ".codex/config.toml"
-CODEX_NATIVE_CATALOG = Path.home() / ".codex/models_cache.json"
+CODEX_CONFIG = Path.home() / ".codex/config.toml"
+CODEX_CATALOG = Path.home() / ".codex/models_cache.json"
 CLAUDE_BIN = str(Path.home() / ".local/bin/claude")
 if not os.access(CLAUDE_BIN, os.X_OK):
     CLAUDE_BIN = shutil.which("claude") or "claude"
-LIVE, ACTIVE, NAMES = (ROOT / name for name in ("settings.json", ".settings-active", "settings.names"))
-DEEPSEEK_COMPAT_URL = "http://127.0.0.1:18768/deepseek"
-# Built-in account templates: what a fresh machine seeds new accounts from.
-# An existing primary profile (settings.json.GLM.bak etc.) takes precedence.
-ORCAROUTER_PROFILE = {"env": {"ANTHROPIC_BASE_URL": "https://api.orcarouter.ai", "ANTHROPIC_MODEL": "orcarouter/auto",
-                              "CLAUDE_CODE_SUBAGENT_MODEL": "inherit", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"},
-                      "model": "orcarouter/auto"}
-GLM_PROFILE = {"env": {"ANTHROPIC_BASE_URL": "https://api.z.ai/api/anthropic", "ANTHROPIC_MODEL": "glm-5.3",
-                       "CLAUDE_CODE_SUBAGENT_MODEL": "inherit", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"},
-               "model": "glm-5.3"}
-DEEPSEEK_PROFILE = {"env": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic", "ANTHROPIC_MODEL": "deepseek-v4-pro",
-                            "CLAUDE_CODE_SUBAGENT_MODEL": "inherit", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"},
-                    "model": "deepseek-v4-pro"}
-CLAUDE_PROFILE = {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "inherit", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"},
-                  "model": "default"}
-CODEX_PROFILE = {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18765", "ANTHROPIC_AUTH_TOKEN": "unused",
-                         "ANTHROPIC_MODEL": "gpt-5.6-sol",
-                         "CLAUDE_CODE_SUBAGENT_MODEL": "inherit", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"},
-                 "model": "gpt-5.6-sol"}
-CURSOR_PROFILE = {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18765", "ANTHROPIC_AUTH_TOKEN": "unused",
-                          "ANTHROPIC_MODEL": "cursor:composer-2.5", "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
-                          "CLAUDE_CODE_SUBAGENT_MODEL": "inherit", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"},
-                  "model": "cursor:composer-2.5"}
-ACCOUNT_TEMPLATES = {"glm": GLM_PROFILE, "deepseek": DEEPSEEK_PROFILE, "orcarouter": ORCAROUTER_PROFILE,
-                     "claude": CLAUDE_PROFILE, "codex": CODEX_PROFILE, "cursor": CURSOR_PROFILE}
-ALIASES = {
-    "glm": "settings.json.GLM.bak",
-    "glm2": "settings.json.GLM2.bak",
-    "deepseek": "settings.json.DS.bak",
-    "claude": "settings.json.CLAUDE.bak",
-    "codex": "settings.json.CODEX.bak",
-    "cursor": "settings.json.CURSOR.bak",
+ROUTER_PORT, ROUTER_UNIT = 18769, "csw-router.service"
+
+# Provider: address of its Messages API and the model a new account starts with.
+# Codex and Cursor accounts have an address of their own, a local claude-code-proxy.
+PROVIDERS = {
+    "Claude": ("", "default"),
+    "Codex": ("", "gpt-6.3-astra"),
+    "DeepSeek": ("https://api.deepseek.com/anthropic", "deepseek-v4-pro"),
+    "GLM": ("https://api.z.ai/api/anthropic", "glm-5.3"),
+    "OrcaRouter": ("https://api.orcarouter.ai", "orcarouter/auto"),
+    "Cursor": ("", "cursor:composer-2.5"),
 }
+# An account is a file: settings.json.<KIND>.<name>.bak. Older versions also had some without a name.
+KINDS = {name.upper(): name for name in PROVIDERS} | {"DS": "DeepSeek", "GLM2": "GLM"}
+PROFILE = re.compile(r"settings\.json\.([A-Z0-9]+)(?:\.([a-z0-9][a-z0-9_-]{0,31}))?\.bak")
+SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+MILLION = {"glm-5.3", "glm-5.3-flash", "deepseek-v4-pro", "deepseek-flash", "deepseek-v4-flash"}
+
+# Variables that choose a provider or a model, besides ANTHROPIC_*: not inherited from the shell that
+# opens a session, and removed from the settings.json that older versions of csw wrote.
 PROVIDER_ENV = {
-    "CSW_PROFILE", "CSW_PROVIDER",
-    "API_TIMEOUT_MS", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
-    "CLAUDE_CODE_EFFORT_LEVEL",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "DISABLE_AUTO_COMPACT",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK",
-    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "API_TIMEOUT_MS", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_AUTO_MODE_SERVER", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK",
+    "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "CLAUDE_CODE_INLINE_TOOLS",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_VERTEX", "DISABLE_AUTO_COMPACT",
+    "ENABLE_TOOL_SEARCH",
 }
-PROVIDER_FIELDS = ("model", "effortLevel", "apiKeyHelper", "forceLoginMethod", "forceLoginOrgUUID")
+# Claude Code subcommands, which take no --model.
+LOCAL_COMMANDS = {"mcp", "plugin", "plugins", "doctor", "update", "upgrade", "install", "agents", "auth",
+                  "attach", "logs", "respawn", "rm", "stop", "kill", "project", "gateway", "import",
+                  "auto-mode", "setup-token", "ultrareview"}
+# What an isolated Claude account shares with the main one.
 SHARED_RESOURCES = ("CLAUDE.md", "AGENTS.md", "agents", "skills", "commands", "workflows", "rules",
                     "hooks", "plugins", "output-styles", "themes", "keybindings.json")
 
 
-def canonical_profile_label(path):
-    for alias, filename in ALIASES.items():
-        if path.name == filename:
-            return alias
-    match = re.fullmatch(r"settings\.json\.(CODEX|CURSOR|CLAUDE|GLM|DEEPSEEK|ORCAROUTER)\.([a-z0-9_-]+)\.bak", path.name)
-    return f"{match[1].lower()}:{match[2]}" if match else path.name
+# --- files ---------------------------------------------------------------------------------------
 
-
-def profile_label(path):
-    canonical = canonical_profile_label(path)
-    if canonical == "codex":
-        match = re.fullmatch(r"Codex \(([a-z0-9][a-z0-9_-]{0,31})\)", names().get(path.name, ""))
-        if match:
-            account = ROOT / f"settings.json.CODEX.{match[1]}.bak"
-            if not account.is_file():
-                return f"codex:{match[1]}"
-    return canonical
-
-
-def effective_model(data):
-    env = data.get("env", {})
-    model = str(env.get("ANTHROPIC_MODEL") or data.get("model") or "default")
-    alias = re.sub(r"\[1m\]$", "", model)
-    return str(env.get(f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL") or model)
-
-
-def selected_data(path):
-    return read_json(LIVE if path.name == active() else path)
-
-
-def model_cache(path):
-    return ROOT / "model-catalogs" / (path.name + ".json")
-
-
-def codex_context_budget(model):
-    """Use Codex's advertised window; let Claude reserve its own compact margin.
-
-    context_window is a default, not an account hard limit. The separate
-    supports_experimental_context flag does not disable this configuration.
-    """
-    raw = re.sub(r"\[1m\]$", "", str(model)).removesuffix("-fast")
+def load_json(path):
+    """A JSON object, or an empty one if the file is missing or damaged."""
     try:
-        catalog = json.loads(CODEX_NATIVE_CATALOG.read_text())
-        record = next((item for item in catalog.get("models", []) if item.get("slug") == raw), None)
-        if record is None:
-            return None
-        default = record.get("context_window")
-        maximum = record.get("max_context_window", default)
-        if not isinstance(default, int) or not isinstance(maximum, int) or min(default, maximum) <= 0:
-            return None
-        config = tomllib.loads(CODEX_NATIVE_CONFIG.read_text()) if CODEX_NATIVE_CONFIG.exists() else {}
-        requested = config.get("model_context_window", default)
-        if not isinstance(requested, int) or requested <= 0:
-            requested = default
-        window = min(requested, maximum)
-        percent = record.get("effective_context_window_percent", 95)
-        if not isinstance(percent, int) or not 1 <= percent <= 100:
-            percent = 95
-        native_effective = window * percent // 100
-        # Claude's AUTO_COMPACT_WINDOW is a window, not a token threshold.
-        # Claude already reserves output space and a compaction buffer inside
-        # it. Applying Codex's 95% here would reserve safety space twice.
-        compact = config.get("model_auto_compact_token_limit", window)
-        if not isinstance(compact, int) or compact <= 0:
-            compact = window
-        return {"window": window, "compact": min(compact, window), "requested": requested,
-                "catalog_default": default, "catalog_maximum": maximum, "margin_percent": percent,
-                "native_effective": native_effective}
-    except (OSError, ValueError, TypeError):
-        return None
-
-
-def documented_context(model, target):
-    """Known windows for this connection; API specs are not subscription limits."""
-    raw = re.sub(r"\[1m\]$", "", str(model))
-    backend = provider(target)
-    if backend == "Codex":
-        raw = raw.removesuffix("-fast")
-        budget = codex_context_budget(raw)
-        if budget:
-            return budget["window"]
-        if raw in ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-daybreak-blue-latest", "gpt-5.5"):
-            return 272000
-    elif backend == "GLM" and raw in ("glm-5.3", "glm-5.3-flash"):
-        return 1000000
-    elif backend == "DeepSeek" and raw in ("deepseek-v4-pro", "deepseek-flash", "deepseek-v4-flash"):
-        return 1000000
-    elif backend == "OrcaRouter":
-        # Ventanas reales publicadas por /v1/models; sin ellas Claude asume 200K.
-        try:
-            windows = json.loads((ROOT / "model-catalogs" / "orca-windows.json").read_text())
-            window = windows.get(raw)
-            return window if isinstance(window, int) else None
-        except (OSError, ValueError):
-            return None
-    elif backend == "Claude sub":
-        if raw in ("opus", "sonnet", "fable", "best", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-5", "claude-fable-5", "claude-fable-5-1"):
-            return 1000000
-        if raw == "haiku" or raw.startswith("claude-haiku-"):
-            return 200000
-    return None
-
-
-def preferred_context_model(model, target):
-    window = documented_context(model, target)
-    base = re.sub(r"\[1m\]$", "", model)
-    if window is not None and window >= 1000000 and provider(target) != "Codex":
-        # These models already support 1M natively; their native picker is kept.
-        if base in ("fable", "best"):
-            return base
-        return base + "[1m]"
-    if window is not None:
-        return base
-    return model
-
-
-def prefer_supported_context(target, model_override=None):
-    backend = provider(target)
-    if isinstance(target.get("model"), str):
-        target["model"] = preferred_context_model(target["model"], target)
-    env = target.setdefault("env", {})
-    for key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
-                "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
-        if isinstance(env.get(key), str) and env[key]:
-            env[key] = preferred_context_model(env[key], target)
-    selected_model = model_override or effective_model(target)
-    window = documented_context(selected_model, target)
-    if backend == "Codex":
-        # Codex models are custom provider IDs. Claude applies MAX_CONTEXT_TOKENS
-        # directly to their untagged IDs; DISABLE_1M_CONTEXT instead asks Claude
-        # to enforce its native 200K cap and produces a contradictory warning.
-        # preferred_context_model already removes a manually entered [1m] suffix.
-        env.pop("CLAUDE_CODE_DISABLE_1M_CONTEXT", None)
-        if window is not None:
-            budget = codex_context_budget(selected_model)
-            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
-            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(budget["compact"] if budget else window)
-    if backend == "OrcaRouter":
-        # [1m] declara la ventana para >=1M (Claude elimina el sufijo antes de
-        # enviar el id); para ventanas menores la fija MAX_CONTEXT_TOKENS.
-        # AUTO_COMPACT al 75% replica el margen que ya usa GLM con ventana 1M.
-        if window is None:
-            env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
-            env.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW", None)
-        else:
-            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(window * 3 // 4)
-            if window < 1000000:
-                env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
-            else:
-                env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
-
-
-def context_label(model, target):
-    window = documented_context(model, target)
-    return "1M" if window is not None and window >= 1000000 else f"{window // 1000}K" if window else "sin verificar"
-
-
-def fetch_model_catalog(path, target):
-    backend = provider(target)
-    env = target.get("env", {})
-    if backend == "Cursor":
-        _, environment, _ = proxy_context(target)
-        if not authenticated("cursor", environment):
-            raise ValueError(f"Falta el login de {profile_label(path)}")
-        auth_path = Path(environment["CCP_CONFIG_DIR"]) / "cursor/auth.json"
-        token = read_json(auth_path).get("accessToken")
-        if not token:
-            raise ValueError(f"Falta el login de {profile_label(path)}")
-        environment["CURSOR_AUTH_TOKEN"] = token
-        environment.pop("CURSOR_API_KEY", None)
-        environment["NO_COLOR"] = "1"
-        result = subprocess.run([str(Path.home() / ".local/bin/cursor-agent"), "models"],
-                                capture_output=True, text=True, timeout=30, env=environment, cwd="/tmp")
-        if result.returncode:
-            raise ValueError(f"No se pudo consultar Cursor. Revisa csw login {profile_label(path)}")
-        rows = []
-        for line in re.sub(r"\x1b\[[0-9;]*m", "", result.stdout).splitlines():
-            match = re.fullmatch(r"([A-Za-z0-9_.-]+) - (.+)", line.strip())
-            if match:
-                rows.append({"model": "cursor:" + match[1], "label": match[2]})
-        source = "Cursor CLI: catálogo de esta cuenta; compatibilidad del proxy no garantizada"
-    elif backend == "Codex":
-        result = subprocess.run(["claude-code-proxy", "models"], capture_output=True, text=True, timeout=20)
-        if result.returncode:
-            raise ValueError("No se pudo consultar el catálogo del proxy")
-        line = next((x for x in result.stdout.splitlines() if x.startswith("codex: ")), "")
-        featured = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-daybreak-blue-latest", "gpt-5.5"]
-        models = [m for m in line.removeprefix("codex: ").split(", ") if m.startswith("gpt-")]
-        models.sort(key=lambda m: (featured.index(m) if m in featured else len(featured), m))
-        rows = [{"model": m, "label": "Daybreak Blue — ciberseguridad defensiva" if m == "gpt-daybreak-blue-latest" else m} for m in models]
-        source = "Catálogo del proxy; acceso sujeto a la cuenta Codex"
-    elif backend in ("GLM", "DeepSeek"):
-        endpoint = "https://api.z.ai/api/paas/v4/models" if backend == "GLM" else "https://api.deepseek.com/models"
-        request = urllib.request.Request(endpoint, headers={"Authorization": "Bearer " + env.get("ANTHROPIC_AUTH_TOKEN", "")})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            data = json.load(response)
-        prefix = "glm-" if backend == "GLM" else "deepseek-"
-        rows = [{"model": m["id"], "label": m["id"]} for m in data.get("data", [])
-                if isinstance(m.get("id"), str) and m["id"].startswith(prefix)]
-        source = f"API {backend}: catálogo anunciado; acceso sujeto al plan"
-    elif backend == "OrcaRouter":
-        # Sin anthropic-version: con ese header la API omite context_length.
-        request = urllib.request.Request("https://api.orcarouter.ai/v1/models?limit=1000",
-                                         headers={"Authorization": "Bearer " + env.get("ANTHROPIC_AUTH_TOKEN", "")})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            data = json.load(response)
-        if data.get("has_more"):
-            raise ValueError("Catálogo OrcaRouter paginado; no soportado todavía")
-        rows = [{"model": m["id"], "label": m["id"], "context_length": m.get("context_length")}
-                for m in data.get("data", []) if isinstance(m.get("id"), str)]
-        rows.sort(key=lambda row: row["model"] != ORCAROUTER_PROFILE["model"])
-        windows = {row["model"]: row["context_length"] for row in rows if isinstance(row.get("context_length"), int)}
-        windows_path = ROOT / "model-catalogs" / "orca-windows.json"
-        try:
-            previous = json.loads(windows_path.read_text())
-            if isinstance(previous, dict):
-                previous.update(windows)
-                windows = previous
-        except (OSError, ValueError):
-            pass
-        # La API omite context_length en parte de las respuestas: se conserva lo conocido.
-        if windows:
-            windows_path.parent.mkdir(mode=0o700, exist_ok=True)
-            write_json(windows_path, windows)
-        source = "API OrcaRouter: catálogo anunciado; acceso sujeto al plan"
-    elif backend == "Claude sub":
-        rows = [{"model": m, "label": m} for m in ("default", "best", "fable", "opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]", "opusplan")]
-        source = "Alias nativos; /model dentro de Claude muestra los modelos disponibles para tu cuenta"
-    else:
-        raise ValueError("No hay catálogo configurado para este proveedor")
-    if not rows:
-        raise ValueError("El proveedor devolvió un catálogo vacío")
-    return {"source": source, "fetched_at": int(time.time()), "models": rows}
-
-
-def model_catalog(path, target, refresh=False):
-    cache = model_cache(path)
-    previous = None
-    if cache.is_file():
-        previous = read_json(cache)
-        if not refresh and time.time() - previous.get("fetched_at", 0) < 3600:
-            return previous
-    try:
-        catalog = fetch_model_catalog(path, target)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        if previous and not refresh:
-            return {**previous, "source": previous["source"] + " (caché antigua; csw models --refresh)"}
-        raise
-    cache.parent.mkdir(mode=0o700, exist_ok=True)
-    write_json(cache, catalog)
-    return catalog
-
-
-def normalize_model(model, target):
-    if model in ("opus", "sonnet", "haiku", "fable"):
-        model = str(target.get("env", {}).get(f"ANTHROPIC_DEFAULT_{model.upper()}_MODEL") or model)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*(?:\[1m\])?", model):
-        raise ValueError("Identificador de modelo inválido; elige uno de csw models")
-    backend = provider(target)
-    if backend == "Cursor":
-        if not model.startswith(("cursor:", "cursor-plan:", "cursor-ask:")):
-            model = "cursor:" + model
-    elif backend == "Codex" and not model.startswith("gpt-"):
-        raise ValueError("Usa un ID gpt-* para Codex; los alias Claude ocultan el modelo del proxy")
-    elif backend == "GLM" and not model.startswith("glm-"):
-        raise ValueError("Esta cuenta necesita un modelo glm-*")
-    elif backend == "DeepSeek" and not model.startswith("deepseek-"):
-        raise ValueError("Esta cuenta necesita un modelo deepseek-*")
-    elif backend == "Claude sub" and model not in ("default", "best", "fable", "opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]", "opusplan") and not model.startswith("claude-"):
-        raise ValueError("Esta cuenta usa modelos Claude nativos")
-    return preferred_context_model(model, target)
-
-
-def print_models(path, refresh=False):
-    target = selected_data(path)
-    catalog = model_catalog(path, target, refresh)
-    print(f"{profile_label(path)} — {catalog['source']}")
-    print(f"Principal: {effective_model(target)}")
-    for index, row in enumerate(catalog["models"], 1):
-        model = preferred_context_model(row["model"], target)
-        print(f"{index:3}. {model:<49} {row['label']} · contexto {context_label(model, target)}")
-    return catalog
-
-
-def select_model(value, model=None):
-    path = resolve(value)
-    target = selected_data(path)
-    if model is None and not sys.stdin.isatty():
-        raise ValueError("Indica el modelo: csw model <perfil> <id>")
-    if model is None:
-        print(f"Cargando catálogo de {profile_label(path)} (puede tardar unos segundos)...", flush=True)
-    catalog = model_catalog(path, target)
-    if model is None:
-        model, catalog = ui_module().pick_model(types.SimpleNamespace(**globals()), path, target, catalog)
-        if model is None:
-            return
-    model = normalize_model(model, target)
-    raw = re.sub(r"\[1m\]$", "", model)
-    raw = re.sub(r"^cursor-(plan|ask):", "cursor:", raw)
-    if provider(target) != "Claude sub" and raw not in {r["model"] for r in catalog["models"]}:
-        raise ValueError("Modelo fuera del catálogo. Actualízalo con csw models <perfil> --refresh")
-    with locked():
-        if path.name == active():
-            shared_module().ensure_idle(types.SimpleNamespace(**globals()))
-        target = selected_data(path)
-        target["model"] = model
-        if path.name == active():
-            target.setdefault("env", {})["ANTHROPIC_MODEL"] = ""
-        elif provider(target) != "Claude sub":
-            target.setdefault("env", {})["ANTHROPIC_MODEL"] = model
-        else:
-            target.setdefault("env", {}).pop("ANTHROPIC_MODEL", None)
-        prefer_supported_context(target)
-        write_json(path, target)
-        if path.name == active():
-            write_json(LIVE, target)
-    print(f"Guardado en {profile_label(path)}: {model} (futuros arranques).")
-    print("En un Claude abierto usa /model. No es necesario abrir otra sesión.")
-
-
-def configure_model_picker(target, path):
-    if provider(target) == "Claude sub":
-        target["modelPicker"] = {"replaceBuiltInOptions": False, "options": []}
-        return
-    try:
-        catalog = model_catalog(path, target)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        print("csw: catálogo no disponible; se conservan los modelos configurados", file=sys.stderr)
-        catalog = {"models": [{"model": effective_model(target), "label": effective_model(target)}]}
-    backend = provider(target)
-    target["modelPicker"] = {"replaceBuiltInOptions": True, "options": [
-        {"model": preferred_context_model(row["model"], target), "label": f"{backend} · {row['label']}",
-         "description": f"{row['model']} · contexto {context_label(row['model'], target)}"}
-        for row in catalog["models"]
-    ]}
-    for family in ("OPUS", "SONNET", "HAIKU", "FABLE"):
-        key = f"ANTHROPIC_DEFAULT_{family}_MODEL"
-        if key in target.get("env", {}):
-            target["env"][key + "_NAME"] = f"{backend} · {target['env'][key]}"
-            target["env"][key + "_DESCRIPTION"] = f"Vía {profile_label(path)}"
-
-
-def status_model(payload, environment=None):
-    environment = os.environ if environment is None else environment
-    model = str(payload.get("model", {}).get("id") or payload.get("model", {}).get("display_name") or "sin modelo")
-    if model in ("opus", "sonnet", "haiku", "fable"):
-        model = environment.get(f"ANTHROPIC_DEFAULT_{model.upper()}_MODEL", model)
-    backend = environment.get("CSW_PROVIDER") or provider({"env": environment})
-    if (environment.get("ANTHROPIC_BASE_URL", "").startswith("http://127.0.0.1:")
-            and environment.get("ANTHROPIC_BASE_URL") != DEEPSEEK_COMPAT_URL):
-        if model.startswith(("cursor:", "cursor-plan:", "cursor-ask:")):
-            backend = "Cursor"
-        elif model.startswith("gpt-"):
-            backend = "Codex"
-        else:
-            backend = "Proxy (alias)"
-    if model in ("cursor:auto", "cursor", "auto"):
-        model += " (modelo final variable)"
-    label = f"{backend} · {environment.get('CSW_PROFILE', 'sesión')} · {model}"
-    window = payload.get("context_window", {}).get("context_window_size")
-    if isinstance(window, (int, float)) and window > 0:
-        label += " · ctx " + (f"{window / 1000000:g}M" if window >= 1000000 else f"{window / 1000:g}K")
-    return "".join(c for c in label if c.isprintable())
-
-
-def provider_key(key):
-    return key.startswith("ANTHROPIC_") or key in PROVIDER_ENV
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def read_json(path):
-    data = json.loads(path.read_text())
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        data = None
     if not isinstance(data, dict) or not isinstance(data.get("env", {}), dict):
-        raise ValueError(f"Configuración inválida: {path.name}")
-    if any(not isinstance(value, (str, int, float, bool)) for value in data.get("env", {}).values()):
-        raise ValueError(f"Variable de entorno inválida: {path.name}")
+        raise ValueError(f"No se entiende {path}: está dañado o a medio escribir")
     return data
+
+
+def existing_json(path):
+    """A file about to be rewritten: empty only if there is none, never because it could not be read."""
+    return read_json(path) if path.is_file() else {}
 
 
 def atomic_write(path, text):
@@ -461,11 +111,19 @@ def atomic_write(path, text):
         raise ValueError(f"No se sustituye un enlace simbólico: {path}")
     fd, temporary = tempfile.mkstemp(prefix=".csw-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        for attempt in range(50):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                # Windows refuses to replace a file another process (Claude) has open for a moment.
+                if os.name != "nt" or attempt == 49:
+                    raise
+                time.sleep(0.05)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -475,824 +133,1224 @@ def write_json(path, data):
     atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def active():
-    return ACTIVE.read_text().strip() if ACTIVE.exists() else ""
-
-
-def names():
-    return dict(line.split("\t", 1) for line in NAMES.read_text().splitlines()
-                if "\t" in line) if NAMES.exists() else {}
-
-
-def profile_path(name):
-    if not re.fullmatch(r"settings\.json\.[A-Za-z0-9_.-]+", name):
-        raise ValueError("Nombre de perfil inválido; usa un nombre sin rutas")
-    path = ROOT / name
-    if path.is_symlink():
-        raise ValueError("Los perfiles deben ser archivos, no enlaces simbólicos")
-    return path
-
-
-def profiles(archives=False):
-    files = sorted(p.name for p in ROOT.glob("settings.json.*") if p.is_file())
-    labels = names()
-    return files if archives else [
-        f for f in files if f in ALIASES.values() or f == active()
-        or (f in labels and not labels[f].startswith("Snapshot"))
-    ]
-
-
-def resolve(value):
-    account = re.fullmatch(r"(codex|cursor|claude|glm|deepseek|orcarouter):([a-z0-9][a-z0-9_-]{0,31})", value)
-    if account:
-        account_name = f"settings.json.{account[1].upper()}.{account[2]}.bak"
-        account_path = profile_path(account_name)
-        primary_name = ALIASES.get(account[1])
-        primary = profile_path(primary_name) if primary_name else None
-        if not account_path.is_file() and primary and primary.is_file() and profile_label(primary) == value:
-            return primary
-        value = account_name
-    if value.isdecimal():
-        choices = profiles()
-        index = int(value) - 1
-        if not 0 <= index < len(choices):
-            raise ValueError("Índice inválido; consulta csw list")
-        value = choices[index]
-    path = profile_path(ALIASES.get(value.lower(), value))
-    if not path.is_file():
-        raise ValueError(f"No existe: {path.name}")
-    return path
-
-
-def provider(data):
-    env = data.get("env", {})
-    url = str(env.get("ANTHROPIC_BASE_URL", ""))
-    if "api.z.ai" in url:
-        return "GLM"
-    if "api.deepseek.com" in url or url == DEEPSEEK_COMPAT_URL:
-        return "DeepSeek"
-    if "api.orcarouter.ai" in url:
-        return "OrcaRouter"
-    if url.startswith(("http://127.0.0.1:", "http://localhost:")):
-        model = str(env.get("ANTHROPIC_MODEL") or data.get("model", ""))
-        return "Cursor" if model.startswith(("cursor", "composer")) else "Codex"
-    return "Claude sub" if not url or "api.anthropic.com" in url else "API externa"
-
-
-def provider_transport(target):
-    result = copy.deepcopy(target)
-    if provider(result) == "DeepSeek" and (ROOT / ".deepseek-compat-enabled").is_file():
-        result.setdefault("env", {})["ANTHROPIC_BASE_URL"] = DEEPSEEK_COMPAT_URL
-    return result
-
-
-def merge_provider(current, target):
-    merged = copy.deepcopy(current)
-    merged["env"] = {k: v for k, v in current.get("env", {}).items() if not provider_key(k)}
-    merged["env"].update({k: v for k, v in target.get("env", {}).items() if provider_key(k)})
-    for key in PROVIDER_FIELDS:
-        merged.pop(key, None)
-        if key in target:
-            merged[key] = copy.deepcopy(target[key])
-    return merged
-
-
-def proxy_ready(url="http://127.0.0.1:18765"):
+def move_all(moves):
+    """Move several files and folders, or none. Those that do not exist are left out."""
+    done = []
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url + "/healthz", timeout=2) as response:
-            return json.load(response).get("ok") is True
-    except (OSError, ValueError):
-        return False
-
-
-def proxy_context(target):
-    url = target.get("env", {}).get("ANTHROPIC_BASE_URL", "")
-    if url == "http://127.0.0.1:18765":
-        directory, unit = CONFIG_ROOT, "claude-code-proxy.service"
-    else:
-        match = re.fullmatch(r"http://127\.0\.0\.1:(\d+)", str(url))
-        if not match:
-            raise ValueError("La cuenta necesita un proxy local registrado")
-        candidates = [p for p in (CONFIG_ROOT / "accounts").glob("*/config.json")
-                      if read_json(p).get("port") == int(match[1])]
-        if len(candidates) != 1:
-            raise ValueError("No se encuentra la configuración de esta cuenta")
-        directory = candidates[0].parent
-        unit = f"claude-code-proxy@{directory.name}.service"
-    environment = os.environ.copy()
-    environment["CCP_CONFIG_DIR"] = str(directory)
-    # Account selection must not inherit a different Cursor credential from the shell.
-    environment.pop("CCP_CURSOR_AUTH_TOKEN", None)
-    environment.pop("CURSOR_AUTH_TOKEN", None)
-    return str(url), environment, unit
-
-
-def authenticated(backend, environment=None):
-    result = subprocess.run(["claude-code-proxy", backend, "auth", "status"],
-                            capture_output=True, timeout=20, env=environment)
-    return result.returncode == 0
-
-
-def check_proxy(target):
-    target = provider_transport(target)
-    if target.get("env", {}).get("ANTHROPIC_BASE_URL") == DEEPSEEK_COMPAT_URL:
-        if not proxy_ready(DEEPSEEK_COMPAT_URL):
-            subprocess.run(["systemctl", "--user", "start", "csw-deepseek-compat.service"], check=True)
-            for _ in range(20):
-                if proxy_ready(DEEPSEEK_COMPAT_URL):
-                    break
-                time.sleep(0.1)
-            else:
-                raise ValueError("El adaptador DeepSeek no está disponible; perfil actual conservado")
-        return
-    if not str(target.get("env", {}).get("ANTHROPIC_BASE_URL", "")).startswith("http://127.0.0.1:"):
-        return
-    url, environment, unit = proxy_context(target)
-    backend = provider(target).lower()
-    if not authenticated(backend, environment):
-        directory = Path(environment["CCP_CONFIG_DIR"])
-        account = backend if directory == CONFIG_ROOT else f"{backend}:{directory.name.split('-', 1)[1]}"
-        raise ValueError(f"Falta iniciar sesión: csw login {account}. Perfil actual conservado.")
-    if not proxy_ready(url):
-        subprocess.run(["systemctl", "--user", "start", unit], check=True)
-        for _ in range(20):
-            if proxy_ready(url):
-                break
-            time.sleep(0.2)
-        else:
-            raise ValueError("El proxy no responde. Consulta csw doctor; perfil actual conservado.")
+        for source, destination in moves:
+            if source and source.exists():
+                source.replace(destination)
+                done.append((source, destination))
+    except OSError:
+        for source, destination in reversed(done):
+            destination.replace(source)
+        raise
 
 
 def locked():
     stream = (ROOT / ".csw.lock").open("a")
-    fcntl.flock(stream, fcntl.LOCK_EX)
+    portable_module().flock(stream)
     return stream
 
 
 @contextlib.contextmanager
 def account_lock(path, exclusive=False):
+    """Shared while a session uses an account; exclusive to move or retire it."""
     directory = ROOT / "account-locks"
     directory.mkdir(mode=0o700, exist_ok=True)
+    busy = ValueError(f"Hay una sesión abierta con {profile_label(path)}, quizá en segundo plano; ciérrala antes (csw sessions)")
     with (directory / (path.name + ".lock")).open("a") as stream:
         try:
-            fcntl.flock(stream, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
+            portable_module().flock(stream, exclusive=exclusive, blocking=not exclusive)
         except BlockingIOError:
-            raise ValueError("Esta cuenta tiene una sesión o login abierto; ciérralo antes de retirarla") from None
+            raise busy from None
+        # In the background it no longer has its csw run, but it still renews the login of its own directory.
+        if exclusive and any(record["store"] == account_directory(path)[0] for record in sessions_module().live(api()).values()):
+            raise busy
         yield
 
 
+# --- accounts ------------------------------------------------------------------------------------
+
+def profiles():
+    """Account files, in the order of csw list."""
+    found = [(path, PROFILE.fullmatch(path.name)) for path in ROOT.glob("settings.json.*.bak")]
+    return sorted((path for path, match in found if match and match[1] in KINDS and path.is_file() and not path.is_symlink()),
+                  key=lambda path: path.name)
+
+
+def provider(path):
+    return KINDS[PROFILE.fullmatch(path.name)[1]]
+
+
+def profile_label(path):
+    kind, slug = PROFILE.fullmatch(path.name).groups()
+    return f"{provider(path).lower()}:{slug}" if slug else {"DS": "deepseek"}.get(kind, kind.lower())
+
+
+def other_accounts(backend=None):
+    """The accounts with a key of their own. Of one provider, the last chosen with csw <account> goes first: it serves its models."""
+    return sorted((path for path in profiles() if provider(path) != "Claude" and backend in (None, provider(path))),
+                  key=lambda path: (provider(path), -load_json(path).get("used", 0)))
+
+
+def resolve(value):
+    """An account by its number, its name, or whatever part of the name only one has."""
+    paths, value = profiles(), value.lower()
+    if value.isdecimal():
+        if not 1 <= int(value) <= len(paths):
+            raise ValueError("Número inválido; consulta csw list")
+        return paths[int(value) - 1]
+    found = [p for p in paths if profile_label(p) == value] or [p for p in paths if value in profile_label(p).split(":")]
+    if len(found) > 1:
+        raise ValueError(f"Varias cuentas coinciden con {value}: {', '.join(map(profile_label, found))}. "
+                         "Usa el nombre completo o su número de csw list")
+    if not found:
+        raise ValueError(f"No existe la cuenta {value}. Las tuyas: csw list. Los comandos: csw help")
+    return found[0]
+
+
 def account_directory(path):
-    match = re.fullmatch(r"settings\.json\.(CLAUDE|CODEX|CURSOR)\.([a-z0-9_-]+)\.bak", path.name)
-    if not match:
-        return None, None
-    backend, slug = match[1].lower(), match[2]
+    """Where an account keeps its login, and the service of its proxy (Codex and Cursor)."""
+    backend, slug = provider(path).lower(), PROFILE.fullmatch(path.name)[2]
     if backend == "claude":
-        return ROOT / "accounts/claude" / slug, None
-    return CONFIG_ROOT / "accounts" / f"{backend}-{slug}", f"claude-code-proxy@{backend}-{slug}.service"
+        return ROOT / "accounts/claude" / (slug or "_primary"), None
+    if backend in ("codex", "cursor"):
+        if not slug:
+            return CONFIG_ROOT, "claude-code-proxy.service"
+        return CONFIG_ROOT / "accounts" / f"{backend}-{slug}", f"claude-code-proxy@{backend}-{slug}.service"
+    return None, None
 
 
-def legacy_session_running(path, target):
-    directory, _ = account_directory(path)
-    url = target.get("env", {}).get("ANTHROPIC_BASE_URL", "")
-    key = target.get("env", {}).get("ANTHROPIC_AUTH_TOKEN", "")
-    for process in Path("/proc").glob("[0-9]*"):
-        try:
-            if process.stat().st_uid != os.getuid():
-                continue
-            command = (process / "cmdline").read_bytes().split(b"\0")
-            if not command or not Path(os.fsdecode(command[0])).name.startswith(("claude", "claude.exe")) or b"proxy" in command[0]:
-                continue
-            env = dict(part.split(b"=", 1) for part in (process / "environ").read_bytes().split(b"\0") if b"=" in part)
-            if env.get(b"CSW_PROFILE") in {profile_label(path).encode(), canonical_profile_label(path).encode()}:
-                return True
-            if directory and env.get(b"CLAUDE_CONFIG_DIR") == str(directory).encode():
-                return True
-            if url and env.get(b"ANTHROPIC_BASE_URL") == str(url).encode() and env.get(b"ANTHROPIC_AUTH_TOKEN", b"") == str(key).encode():
-                return True
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
+def effective_model(data):
+    """The model saved in an account, resolving the aliases that older versions could store."""
+    env = data.get("env", {})
+    model = str(env.get("ANTHROPIC_MODEL") or data.get("model") or "default")
+    return str(env.get(f"ANTHROPIC_DEFAULT_{bare_model(model).upper()}_MODEL") or model)
+
+
+# --- models --------------------------------------------------------------------------------------
+# A model is a row {"model", "label", "window"}; the last one, its context in tokens, may be missing.
+
+def bare_model(model):
+    return re.sub(r"\[1m\]$", "", str(model or ""))
+
+
+def is_claude(model):
+    """Whether a model is one of Claude's: claude-… or an alias such as opus. The names of the others have more to them."""
+    return re.fullmatch(r"claude-.+|[a-z]*", bare_model(model)) is not None
+
+
+def model_id(row):
+    """As Claude Code needs it: [1m] is how it learns of a window of a million tokens."""
+    return row["model"] + ("[1m]" if (row.get("window") or 0) >= 1_000_000 else "")
+
+
+def window_label(row):
+    window = row.get("window")
+    return "sin verificar" if not window else "1M" if window >= 1_000_000 else f"{window // 1000}K"
+
+
+def model_cache(path):
+    return ROOT / "model-catalogs" / (path.name + ".json")
+
+
+def offered(path):
+    """An account's models as last fetched; before the first time, the one it is set to."""
+    model = bare_model(effective_model(load_json(path)))
+    return load_json(model_cache(path)).get("models") or [{"model": model, "label": model}]
+
+
+def find_model(model, account=None):
+    """(account, row) of whoever offers a model, among one account's or all; None for Claude's models."""
+    raw = bare_model(model)
+    if not raw or raw.startswith("claude-"):
+        return None
+    aliases = {raw, raw.removesuffix("-fast"), re.sub(r"^cursor-(plan|ask):", "cursor:", raw)}
+    for path in [account] if account else other_accounts():
+        for row in offered(path):
+            if row["model"] in aliases:
+                return path, {**row, "model": raw}
+            if row["model"] == "cursor:" + raw:
+                return path, row
+    return None
+
+
+def normalize_model(model, account=None):
+    found = find_model(model, account)
+    if found:
+        return model_id(found[1])
+    if account:
+        raise ValueError(f"{profile_label(account)} no ofrece {model}. Sus modelos: csw models {profile_label(account)} --refresh")
+    return model  # one of Claude's: Claude Code checks it
+
+
+def starting_model(path):
+    """The model an account's sessions start with: the saved one while the account still offers it."""
+    saved = effective_model(read_json(path))
+    if provider(path) == "Claude":
+        return saved if is_claude(saved) else "default"
+    found = find_model(saved, path)
+    return model_id(found[1] if found else offered(path)[0])
+
+
+def codex_window(record):
+    """What Codex's config.toml asks for, within what the model allows."""
+    default, maximum = record.get("context_window"), record.get("max_context_window")
+    if not isinstance(default, int) or default <= 0:
+        return None
+    try:
+        requested = tomllib.loads(CODEX_CONFIG.read_text(encoding="utf-8")).get("model_context_window")
+    except (OSError, ValueError):
+        requested = None
+    return min(requested if isinstance(requested, int) and requested > 0 else default,
+               maximum if isinstance(maximum, int) and maximum > 0 else default)
+
+
+def codex_models():
+    """Those of Codex CLI's /model, in its order; without Codex CLI, those its proxy knows."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        # Codex renews this list only when used, so new models never showed up here.
+        subprocess.run([shutil.which("codex") or "codex", "debug", "models"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    records = [m for m in load_json(CODEX_CATALOG).get("models", []) if isinstance(m, dict)
+               and m.get("visibility") == "list" and m.get("supported_in_api") is True
+               and re.fullmatch(r"gpt-[A-Za-z0-9_.-]+", str(m.get("slug", "")))]
+    if records:
+        records.sort(key=lambda m: m["priority"] if isinstance(m.get("priority"), int) else 999)
+        return [{"model": m["slug"], "label": str(m.get("display_name") or m["slug"]), "window": codex_window(m)} for m in records]
+    shown = subprocess.run(["claude-code-proxy", "models"], capture_output=True, text=True, timeout=20).stdout
+    line = next((line for line in shown.splitlines() if line.startswith("codex: ")), "")
+    return [{"model": m, "label": m} for m in line.removeprefix("codex: ").split(", ") if m.startswith("gpt-")]
+
+
+def cursor_models(path):
+    _, environment, _ = account_proxy(path)
+    token = load_json(Path(environment["CCP_CONFIG_DIR"]) / "cursor/auth.json").get("accessToken")
+    if not token:
+        raise ValueError(f"Falta iniciar sesión: csw login {profile_label(path)}")
+    environment.pop("CURSOR_API_KEY", None)
+    environment.update(CURSOR_AUTH_TOKEN=token, NO_COLOR="1")
+    shown = subprocess.run([str(Path.home() / ".local/bin/cursor-agent"), "models"], capture_output=True, text=True,
+                           timeout=30, env=environment, cwd=tempfile.gettempdir()).stdout
+    found = (re.fullmatch(r"([A-Za-z0-9_.-]+) - (.+)", line.strip()) for line in re.sub(r"\x1b\[[0-9;]*m", "", shown).splitlines())
+    return [{"model": "cursor:" + match[1], "label": match[2]} for match in found if match]
+
+
+def fetch_models(path):
+    backend = provider(path)
+    if backend == "Codex":
+        return codex_models()
+    if backend == "Cursor":
+        return cursor_models(path)
+    url, prefix = {"DeepSeek": ("https://api.deepseek.com/models", "deepseek-"),
+                   "GLM": ("https://api.z.ai/api/paas/v4/models", "glm-"),
+                   "OrcaRouter": ("https://api.orcarouter.ai/v1/models?limit=1000", "")}[backend]
+    token = str(read_json(path).get("env", {}).get("ANTHROPIC_AUTH_TOKEN") or "")
+    request = urllib.request.Request(url)
+    request.add_unredirected_header("Authorization", "Bearer " + token)  # the key goes nowhere else
+    with urllib.request.urlopen(request, timeout=20) as response:
+        records = [m for m in json.load(response).get("data", []) if isinstance(m.get("id"), str) and m["id"].startswith(prefix)]
+    # OrcaRouter leaves the context out of some answers: what was known stays.
+    known = {row["model"]: row.get("window") or row.get("context_length") for row in offered(path)}
+    rows = [{"model": m["id"], "label": str(m.get("name") or m["id"]),
+             "window": 1_000_000 if m["id"] in MILLION else m.get("context_length") or known.get(m["id"])} for m in records]
+    return sorted(rows, key=lambda row: row["model"] != PROVIDERS[backend][1])
+
+
+def models(path, refresh=False):
+    """An account's models, fetched again when the last list is over an hour old."""
+    cached = load_json(model_cache(path))
+    if cached.get("models") and not refresh and time.time() - cached.get("fetched_at", 0) < 3600:
+        return cached["models"]
+    try:
+        rows = fetch_models(path)
+        if not rows:
+            raise ValueError(f"{profile_label(path)} no ha devuelto ningún modelo")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if cached.get("models") and not refresh:
+            return cached["models"]
+        raise
+    model_cache(path).parent.mkdir(mode=0o700, exist_ok=True)
+    write_json(model_cache(path), {"fetched_at": int(time.time()), "models": rows})
+    return rows
+
+
+def renew_models():
+    """Fetch every account's models and offer them in /model. The router calls it every hour."""
+    for path in other_accounts():
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            models(path, refresh=True)  # an account that fails keeps its last list
+    update_settings()
+
+
+def print_models(value, refresh=False):
+    path = resolve(value)
+    if provider(path) == "Claude":
+        raise ValueError("Los modelos de tu suscripción los enseña /model dentro de Claude")
+    rows = models(path, refresh)
+    print(f"{profile_label(path)} arranca con {starting_model(path)}")
+    for number, row in enumerate(rows, 1):
+        print(f"{number:>3}. {model_id(row):<44} {row['label']} · contexto {window_label(row)}")
+    if refresh:
+        update_settings()
+
+
+def select_model(value, model=None):
+    """Save the model an account's sessions start with."""
+    path = resolve(value)
+    claude = provider(path) == "Claude"
+    if model is None:
+        if claude or not sys.stdin.isatty():
+            raise ValueError(f"Indica el modelo: csw model {profile_label(path)} <modelo>")
+        model = ui_module().pick_model(api(), path, models(path))
+        if model is None:
+            return
+    if claude and not is_claude(model):
+        raise ValueError(f"{model} no es un modelo de Claude")
+    model = model if claude else normalize_model(model, path)
+
+    def change(settings):
+        found = find_model(settings.get("model"))
+        in_use = found[0] == path if found else path == claude_login()
+        data = read_json(path)
+        data.setdefault("env", {}).pop("ANTHROPIC_MODEL", None)
+        write_json(path, {**data, "model": model})
+        if in_use:
+            settings["model"] = model
+    update_settings(change)
+    print(f"{profile_label(path)} arrancará con {model}. En una sesión abierta, cámbialo con /model.")
+
+
+# --- the router ----------------------------------------------------------------------------------
+
+def router_key():
+    """The secret first segment of the router's address. The file exists while the router is on."""
+    path = ROOT / "router.key"
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+
+
+def native_url():
+    """Where sessions send their requests; empty for Anthropic itself, without the router."""
+    key = router_key()
+    return f"http://127.0.0.1:{ROUTER_PORT}/{key}" if key else ""
+
+
+def route_model(model, account=None, preferred=None):
+    """For the router: the account that answers for a model, or None for Anthropic.
+
+    A session without the Claude login names its account, which then answers for every model. One that
+    csw run opened on one of several accounts of a provider prefers it for the models it has.
+    """
+    named = next((path for path in other_accounts() if profile_label(path) == (account or preferred)), None)
+    if account:
+        path = named
+    else:
+        path = (named and find_model(model, named) or find_model(model) or [None])[0]
+    if path is None:
+        return None
+    env = read_json(path).get("env", {})
+    route = {"url": PROVIDERS[provider(path)][0] or env["ANTHROPIC_BASE_URL"],
+             "token": str(env.get("ANTHROPIC_AUTH_TOKEN") or ""), "account": profile_label(path)}
+    if account and bare_model(model).startswith("claude-"):
+        route["model"] = bare_model(starting_model(path))  # a small request of Claude Code itself
+    return route
+
+
+def revive_account(account):
+    """For the router: start an account's proxy again. True if it is up."""
+    try:
+        check_proxy(resolve(account))
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def router_ready(timeout=1.0):
+    return answers(native_url(), timeout)  # behind the key: another program there, or a router of before, does not count
+
+
+def ensure_router():
+    """Start the router if it is on but does not answer (after a reboot, or if it was killed)."""
+    if not router_key() or router_ready():
+        return True
+    systemctl("start", ROUTER_UNIT)
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        if router_ready(0.5):
+            return True
+        time.sleep(0.1)
     return False
 
 
-def remove_account(value):
-    path = resolve(value)
-    with locked(), account_lock(path, exclusive=True):
-        identifier = profile_label(path)
-        if hot_module().profile_in_use(types.SimpleNamespace(**globals()), path.name):
-            raise ValueError("Esta cuenta está seleccionada en una sesión csw hot; cambia esa sesión antes de retirarla")
-        if path.name == active():
-            raise ValueError("Es el perfil seleccionado. Selecciona otro con csw antes de retirarlo")
-        target = read_json(path)
-        if legacy_session_running(path, target):
-            raise ValueError("Hay una sesión de Claude usando esta conexión; ciérrala antes de retirarla")
-        directory, unit = account_directory(path)
-        if directory and directory.is_symlink():
-            raise ValueError("El directorio de cuenta no debe ser un enlace simbólico")
-        if NAMES.is_symlink():
-            raise ValueError("El registro de nombres no debe ser un enlace simbólico")
-        if directory and unit:
-            url = target.get("env", {}).get("ANTHROPIC_BASE_URL")
-            for other in profiles():
-                if other != path.name and read_json(ROOT / other).get("env", {}).get("ANTHROPIC_BASE_URL") == url:
-                    raise ValueError(f"Otro perfil comparte esta cuenta: {other}. Retira primero ese perfil")
-        labels = names()
-        archive_root = ROOT / "removed-accounts"
-        archive_root.mkdir(mode=0o700, exist_ok=True)
-        archive = Path(tempfile.mkdtemp(prefix=identifier.replace(":", "-") + "-", dir=archive_root))
-        enabled = running = False
-        if unit:
-            enabled = subprocess.run(["systemctl", "--user", "is-enabled", unit], capture_output=True).returncode == 0
-            running = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True).returncode == 0
-        metadata = {"profile": path.name, "label": labels.get(path.name, profile_label(path)),
-                    "has_directory": bool(directory and directory.exists()), "enabled": enabled, "running": running,
-                    "has_catalog": model_cache(path).is_file()}
-        write_json(archive / "metadata.json", metadata)
-        moved = []
-        try:
-            if unit:
-                subprocess.run(["systemctl", "--user", "disable", "--now", unit], check=True, capture_output=True)
-            path.rename(archive / "profile.json")
-            moved.append((archive / "profile.json", path))
-            if metadata["has_directory"]:
-                directory.rename(archive / "account")
-                moved.append((archive / "account", directory))
-            if metadata["has_catalog"]:
-                model_cache(path).rename(archive / "catalog.json")
-                moved.append((archive / "catalog.json", model_cache(path)))
-            labels.pop(path.name, None)
-            atomic_write(NAMES, "".join(f"{key}\t{label}\n" for key, label in labels.items()))
-        except Exception:
-            for archived, original in reversed(moved):
-                archived.rename(original)
-            if unit and enabled:
-                subprocess.run(["systemctl", "--user", "enable", unit], capture_output=True)
-            if unit and running:
-                subprocess.run(["systemctl", "--user", "start", unit], capture_output=True)
-            raise
-    print(f"Retirado: {identifier}. Copia privada recuperable: {archive}")
-    print(f"Restaurar: csw restore {archive.name}")
-    if directory is None and provider(target) in ("Claude sub", "Codex", "Cursor"):
-        print("Se retiró el perfil principal de csw; su login compartido se conserva.")
-    print("No cancela suscripciones ni revoca claves API; la copia conserva sus credenciales.")
+def require_router():
+    if not router_key():
+        with contextlib.redirect_stdout(sys.stderr):  # the output of csw run is Claude's alone
+            router("on")
+    elif not ensure_router():
+        raise ValueError("El enrutador no responde: csw router restart")
 
 
-def restore_account(identifier):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", identifier) or identifier in (".", ".."):
-        raise ValueError("Identificador de archivo inválido")
-    archive = ROOT / "removed-accounts" / identifier
-    if archive.is_symlink():
-        raise ValueError("El archivo no debe ser un enlace simbólico")
-    metadata = read_json(archive / "metadata.json")
-    path = profile_path(metadata["profile"])
-    directory, unit = account_directory(path)
-    with locked(), account_lock(path, exclusive=True):
-        if path.exists() or (metadata["has_directory"] and (directory is None or directory.exists())):
-            raise ValueError("La cuenta o el perfil ya existen; no se sobrescriben")
-        read_json(archive / "profile.json")
-        if metadata.get("has_catalog") and model_cache(path).exists():
-            raise ValueError("Ya existe un catálogo para este perfil; no se sobrescribe")
-        if (archive / "profile.json").is_symlink() or (archive / "account").is_symlink() or NAMES.is_symlink():
-            raise ValueError("El archivo de recuperación contiene enlaces no admitidos")
-        (archive / "profile.json").rename(path)
-        try:
-            if metadata["has_directory"]:
-                directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                (archive / "account").rename(directory)
-            if metadata.get("has_catalog"):
-                model_cache(path).parent.mkdir(mode=0o700, exist_ok=True)
-                (archive / "catalog.json").rename(model_cache(path))
-            set_name(path, metadata["label"])
-        except Exception:
-            if metadata["has_directory"] and directory.exists():
-                directory.rename(archive / "account")
-            if metadata.get("has_catalog") and model_cache(path).exists():
-                model_cache(path).rename(archive / "catalog.json")
-            path.rename(archive / "profile.json")
-            raise
-    if unit and metadata.get("enabled"):
-        subprocess.run(["systemctl", "--user", "enable", unit], check=True, capture_output=True)
-    print(f"Restaurado: {profile_label(path)}. Selección actual conservada; para abrir: csw run {profile_label(path)}")
+def router(action="status"):
+    """The service that lets /model offer every account's models. It turns on with the first account that needs it."""
+    path = ROOT / "router.key"
+    if action == "on":
+        require_claude_login()
+        with locked():  # of several at once, only one makes the key
+            new, copied = not router_key(), None
+            if new:
+                systemctl("stop", ROUTER_UNIT)  # one left from before would not know it
+                copied = keep_settings()  # now: the router writes settings.json as soon as it starts
+                atomic_write(path, secrets.token_urlsafe(24) + "\n")
+        if not ensure_router():
+            if new:
+                path.unlink()
+            raise ValueError(f"El enrutador no arranca; no se ha cambiado nada. Registro: {ROOT / 'services' / 'csw-router.service.log'}")
+        systemctl("enable", ROUTER_UNIT)
+        update_settings()
+        if copied:
+            print(f"Tu settings.json ya tenía otra conexión o sus propios modelos: ahora manda el enrutador, y queda una copia en {copied}")
+        print("Enrutador activo: /model ofrece los modelos de todas tus cuentas."
+              + (" Reabre las sesiones que ya tuvieras abiertas." if new else ""))
+    elif action == "off":
+        path.unlink(missing_ok=True)
+        update_settings()
+        systemctl("disable", "--now", ROUTER_UNIT)
+        print("Enrutador apagado: Claude Code habla directamente con Anthropic y solo ofrece los modelos de Claude.")
+        print("Si una sesión en segundo plano se para con «No LLM gateway», síguela con csw open.")
+    elif action == "restart":
+        if not router_key():
+            raise ValueError("El enrutador está apagado: csw router on")
+        systemctl("stop", ROUTER_UNIT)
+        if router_ready(0.3):
+            raise ValueError("Sigue en marcha un enrutador que csw no puede parar: reinicia el equipo")
+        if not ensure_router():
+            raise ValueError(f"El enrutador no arranca. Registro: {ROOT / 'services' / 'csw-router.service.log'}")
+        print("Enrutador reiniciado.")
+    elif action == "status":
+        print("Enrutador: " + ("apagado (csw router on)" if not router_key() else "activo" if router_ready()
+                               else "no responde (csw router restart)"))
+    else:
+        raise ValueError("Usa csw router on, off, restart o status")
 
 
-def reloadable_settings(current, target, path):
-    """Publish the route in user settings, without pinning the in-session model."""
-    target = hot_module().credentials(types.SimpleNamespace(**globals()), path, target)
-    target["model"] = effective_model(target)
-    prefer_supported_context(target)
-    configure_model_picker(target, path)
-    merged = merge_provider(current, target)
-    # Claude applies changed env values, but omission can leave an old value live.
-    keys = set(PROVIDER_ENV)
-    keys.update(k for k in current.get("env", {}) if provider_key(k))
-    keys.update(("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"))
-    for key in keys:
-        merged["env"][key] = ""
-    merged["env"].update({k: v for k, v in target.get("env", {}).items() if provider_key(k)})
-    merged["env"].update(ANTHROPIC_MODEL="", CSW_PROFILE=profile_label(path), CSW_PROVIDER=provider(target))
-    if provider(target) == "Claude sub":
-        merged["env"]["ANTHROPIC_BASE_URL"] = "https://api.anthropic.com"
-    merged["apiKeyHelper"] = target.get("apiKeyHelper", "")
-    merged["modelPicker"] = target["modelPicker"]
-    shared_module().install(types.SimpleNamespace(**globals()), merged)
-    return merged
+# --- settings.json -------------------------------------------------------------------------------
+
+CSW_HOOK = re.compile(r"[/\\]csw'? (hook|shared-hook|inherit-hook)$")
 
 
-def switch(value):
-    path = resolve(value)
+def provider_key(key):
+    return key.startswith(("ANTHROPIC_", "CSW_")) or key in PROVIDER_ENV
+
+
+def picker_options():
+    """The /model rows of every other account. A list of hundreds adds only its default: /model has no search."""
+    options = {}
+    for path in other_accounts():
+        rows = offered(path)
+        if len(rows) > 40:
+            rows = [row for row in rows if model_id(row) == starting_model(path)]
+        for row in rows:
+            options.setdefault(row["model"], {
+                "model": model_id(row), "label": f"{provider(path)} · {row['label']}",
+                "description": f"{row['model']} · contexto {window_label(row)}"})
+    return list(options.values())
+
+
+def router_variables():
+    """What takes a session to the router: in settings.json, and again in csw run, as --safe-mode skips that file."""
+    variables = {"ANTHROPIC_BASE_URL": native_url()}
+    # Claude Code guesses the context of models it does not know: this one value serves all those without [1m].
+    window = next((row["window"] for path in other_accounts() if provider(path) == "Codex"
+                   for row in offered(path)[:1] if row.get("window")), None)
+    if window:
+        variables["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
+    return variables
+
+
+def install_hook(settings, wanted):
+    """Have sessions start the router when it is down, instead of failing to connect."""
+    hooks = settings.pop("hooks", None) or {}
+    for event in list(hooks):
+        entries = []
+        for entry in hooks[event]:
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                kept = [h for h in entry["hooks"] if not (isinstance(h, dict) and CSW_HOOK.search(str(h.get("command"))))]
+                if not kept and entry["hooks"]:
+                    continue
+                entry = {**entry, "hooks": kept}
+            entries.append(entry)
+        hooks[event] = entries
+    if wanted:
+        portable = portable_module()
+        command = " ".join(shlex.quote(portable.script_path(path)) for path in (portable.PYTHON, portable.CSW_BIN)) + " hook"
+        for event in ("SessionStart", "UserPromptSubmit", "StopFailure"):
+            hooks.setdefault(event, []).append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+    hooks = {event: entries for event, entries in hooks.items() if entries}
+    if hooks:
+        settings["hooks"] = hooks
+
+
+def keep_settings():
+    """Before the router takes their place, keep a copy of a key or a gateway the user had in settings.json."""
+    settings = load_json(LIVE)
+    env = settings.get("env") or {}
+    theirs = [env.get(key) for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_MAX_CONTEXT_TOKENS")]
+    if "CSW_PROFILE" in env or not any([*theirs, settings.get("modelPicker")]):
+        return None
+    copied = ROOT / "settings.json.antes-de-csw"
+    atomic_write(copied, LIVE.read_text(encoding="utf-8"))
+    return copied
+
+
+def update_settings(change=None):
+    """Bring settings.json up to date: the router's address, its models in /model and its hook. The rest is the user's."""
     with locked():
-        current = read_json(LIVE)
-        same = path.name == active()
-        target = copy.deepcopy(current) if same else read_json(path)
-        check_proxy(target)
-        merged = reloadable_settings(current, target, path)
-        previous = profile_path(active()) if active() else ROOT / "settings.json.autosave"
-        for destination in (LIVE, ACTIVE, previous):
-            if destination.is_symlink():
-                raise ValueError(f"No se sustituye un enlace simbólico: {destination}")
-        if not same:
-            write_json(previous, current)
-        if merged != current:
-            write_json(LIVE, merged)
-        if not same:
-            atomic_write(ACTIVE, path.name + "\n")
-    print(f"settings.json → {names().get(path.name, profile_label(path))} ({provider(merged)})")
-    print("No se ha abierto ni reiniciado Claude. El cambio se publica aunque haya turnos, subagentes o goals activos.")
-    print("Una petición ya enviada termina con la cuenta anterior; las nuevas usarán la elegida cuando Claude recargue settings.json.")
-    print("Espera un par de segundos. Si el modelo actual no pertenece a la cuenta nueva, usa /model antes del siguiente mensaje.")
-    print("Las sesiones antiguas con --settings/csw run, y las sesiones hot aisladas, conservan su conexión.")
-    if provider(merged) == "Cursor":
-        print("Cursor: texto comprobado; su adaptador no admite todavía las herramientas nativas. Esas llamadas devuelven un error explícito.")
+        live = existing_json(LIVE)
+        settings = copy.deepcopy(live)
+        env = settings.setdefault("env", {})
+        if "CSW_PROFILE" in env:  # older versions pointed the whole file at one provider
+            for key in [key for key in env if provider_key(key)]:
+                del env[key]
+            settings.pop("modelPicker", None)
+            if not settings.get("apiKeyHelper"):
+                settings.pop("apiKeyHelper", None)
+        if change:
+            change(settings)
+        url = native_url()
+        was_on = str(env.get("ANTHROPIC_BASE_URL", "")).startswith(f"http://127.0.0.1:{ROUTER_PORT}/")
+        if url or was_on:  # without the router these two are the user's
+            env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
+            settings.pop("modelPicker", None)
+        if url:
+            # Empty, so that a key exported in some shell does not replace the Claude login.
+            env.update({**router_variables(), "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""})
+            options = picker_options()
+            if options:
+                settings["modelPicker"] = {"replaceBuiltInOptions": False, "options": options}
+        elif was_on:
+            env["ANTHROPIC_BASE_URL"] = ""  # open sessions would keep a variable that just disappears
+            if not is_claude(settings.get("model")):
+                settings["model"] = "default"
+        install_hook(settings, bool(url))
+        if not env:
+            del settings["env"]
+        if settings != live:
+            write_json(LIVE, settings)
 
 
-def show_list(archives=False):
-    entries = list(profiles(archives))
-    if not entries:
-        print("Sin perfiles todavía. Crea uno: csw add glm|deepseek|orcarouter|claude|codex|cursor <nombre>")
+# --- Claude logins -------------------------------------------------------------------------------
+
+def global_config():
+    # Claude keeps .claude.json beside its default directory, but inside a custom CLAUDE_CONFIG_DIR.
+    return ROOT.parent / ".claude.json" if ROOT == Path.home() / ".claude" else ROOT / ".claude.json"
+
+
+def update_global_config(change):
+    """Edit Claude's own .claude.json; an unreadable file is left alone, never rebuilt."""
+    path = global_config()
+    data = existing_json(path)
+    before = copy.deepcopy(data)
+    change(data)
+    if data != before:
+        write_json(path, data)
+
+
+def claude_login():
+    """The account whose login sits in ROOT, the store Claude Code itself uses and renews. None if there is no login.
+
+    A login made without csw gets its account here, so that no other one can take its place and lose it.
+    """
+    marker = ROOT / ".claude-login"
+    names = [marker.read_text(encoding="utf-8").strip()] if marker.is_file() else []
+    found = next((ROOT / name for name in [*names, "settings.json.CLAUDE.bak"] if name and (ROOT / name).is_file()), None)
+    if found or not existing_json(ROOT / ".credentials.json").get("claudeAiOauth"):
+        return found
+    email = str((load_json(global_config()).get("oauthAccount") or {}).get("emailAddress") or "")
+    slug = re.sub(r"[^a-z0-9_-]+", "-", email.split("@")[0].lower()).strip("-_")[:30] or "main"
+    free = (ROOT / f"settings.json.CLAUDE.{slug}{number}.bak" for number in ("", *range(2, 100)))
+    path = next(path for path in free if not path.exists() and not account_directory(path)[0].exists())
+    write_json(path, {"env": {}, "model": load_json(LIVE).get("model") or "default"})
+    atomic_write(marker, path.name + "\n")
+    print(f"Registrada la cuenta de Claude Code: {profile_label(path)}", file=sys.stderr)
+    return path
+
+
+def require_claude_login():
+    login = claude_login()
+    if login is None:
+        raise ValueError("Falta iniciar sesión en Claude Code: abre claude, escribe /login y repite la orden")
+    return login
+
+
+def claude_store(path):
+    """Where a Claude account's login lives: ROOT while it is the one in use, its own directory otherwise."""
+    return ROOT if path == claude_login() else account_directory(path)[0]
+
+
+def select_claude_login(path):
+    """Make a Claude account the native login.
+
+    Its tokens and account metadata move into ROOT, so Claude Code, the IDE extension, Claude in
+    Chrome and the claude.ai connectors use and renew them as after /login. The outgoing account
+    keeps its (renewed) login in its own directory for the next switch.
+    """
+    outgoing = claude_login()
+    if path == outgoing:
         return
-    labels = names()
-    for index, name in enumerate(entries, 1):
-        try:
-            backend = provider(read_json(ROOT / name))
-        except (ValueError, OSError):
-            backend = "JSON inválido"
-        alias = profile_label(ROOT / name)
-        marker = ">" if name == active() else " "
-        number = "-" if archives else str(index)
-        model = effective_model(selected_data(ROOT / name)) if backend != "JSON inválido" else "—"
-        print(f"{marker} {number:>2}  {alias:<16} {labels.get(name, name):<27} {backend:<10} {model}")
-    if archives:
-        print("Los archivos históricos se activan por nombre completo; los índices son los de csw list.")
+    source = account_directory(path)[0]
+    # A session of this account renews the stored copy; taking it now would fork the login.
+    with account_lock(path, exclusive=True):
+        incoming = load_json(source / ".credentials.json").get("claudeAiOauth")
+        if not isinstance(incoming, dict) or not incoming.get("refreshToken"):
+            raise ValueError(f"Falta iniciar sesión en esa cuenta: csw login {profile_label(path)}")
+        live = existing_json(ROOT / ".credentials.json")
+        current, account = live.get("claudeAiOauth"), load_json(source / ".claude.json").get("oauthAccount")
+
+        def swap(config):
+            # The same login in both places: an earlier switch was cut short, with the outgoing one already kept.
+            if current and current.get("refreshToken") != incoming["refreshToken"]:
+                stash = account_directory(outgoing)[0]
+                stash.mkdir(mode=0o700, parents=True, exist_ok=True)
+                write_json(stash / ".credentials.json", {**existing_json(stash / ".credentials.json"), "claudeAiOauth": current})
+                if config.get("oauthAccount"):
+                    write_json(stash / ".claude.json", {**existing_json(stash / ".claude.json"), "oauthAccount": config["oauthAccount"]})
+            # Without metadata Claude fetches the profile again on its next start.
+            config.pop("oauthAccount", None)
+            if account:
+                config["oauthAccount"] = account
+
+        update_global_config(swap)
+        write_json(ROOT / ".credentials.json", {**live, "claudeAiOauth": incoming})
+        atomic_write(ROOT / ".claude-login", path.name + "\n")
 
 
-def set_name(path, label):
-    if not label or any(c in label for c in "\t\r\n"):
-        raise ValueError("La etiqueta debe ser una línea de texto")
-    if path.name == ALIASES["codex"] and label != "codex" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", label):
-        account = ROOT / f"settings.json.CODEX.{label}.bak"
-        if account.is_file():
-            raise ValueError(f"Ya existe la cuenta codex:{label}; elige otro nombre")
-        label = f"Codex ({label})"
-    labels = names()
-    labels[path.name] = label
-    atomic_write(NAMES, "".join(f"{key}\t{value}\n" for key, value in labels.items()))
-
-
-def doctor():
-    problems = []
-    for alias, filename in ALIASES.items():
-        try:
-            data = read_json(ROOT / filename)
-            print(f"{alias}: configuración válida; {provider(data)}")
-        except (OSError, ValueError):
-            problems.append(alias)
-            print(f"{alias}: falta el perfil o su JSON es inválido")
-    environment = {k: v for k, v in os.environ.items() if not provider_key(k)}
+def link(source, destination):
     try:
-        environment.pop("CLAUDE_CONFIG_DIR", None)
-        status = subprocess.run([CLAUDE_BIN, "--setting-sources", "", "auth", "status", "--json"],
-                                capture_output=True, text=True, timeout=20, env=environment)
-        native_login = json.loads(status.stdout).get("loggedIn") is True
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        native_login = False
-    print("Claude sub: " + ("login presente" if native_login else "pendiente: csw login claude"))
-    if not native_login:
-        problems.append("claude-login")
-    ready = proxy_ready()
-    print("Proxy local: " + ("responde" if ready else "no responde"))
-    if not ready:
-        problems.append("proxy")
-    for backend in ("codex", "cursor"):
-        try:
-            _, environment, _ = proxy_context(read_json(ROOT / ALIASES[backend]))
-            present = authenticated(backend, environment)
-        except (OSError, subprocess.TimeoutExpired):
-            present = False
-        print(f"{backend}: " + ("credenciales presentes" if present else f"pendiente: csw login {backend}"))
-        if not present:
-            problems.append(backend)
-    for path in sorted((CONFIG_ROOT / "accounts").glob("*/config.json")):
-        data = read_json(path)
-        target = {"env": {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{data['port']}"}}
-        url, environment, _ = proxy_context(target)
-        backend = path.parent.name.split("-", 1)[0]
-        present = authenticated(backend, environment)
-        ready = proxy_ready(url)
-        print(f"{path.parent.name}: credenciales={'sí' if present else 'pendientes'}, proxy={'activo' if ready else 'parado'}")
-        if not present or not ready:
-            problems.append(path.parent.name)
-    print("Comprobación local; no verifica cuota ni una respuesta del proveedor.")
-    print("Cursor: herramientas nativas incompatibles con este adaptador; ahora se notifican como error, no como una tarea completada.")
-    problems.append("cursor-tools")
-    return 1 if problems else 0
+        destination.symlink_to(source, target_is_directory=source.is_dir())
+    except OSError:
+        if os.name != "nt":
+            raise
+        # Windows without Developer Mode: junctions and hard links need no privilege.
+        # ponytail: a hard-linked file detaches if an editor replaces it instead of writing in place.
+        if source.is_dir():
+            import _winapi
+            _winapi.CreateJunction(str(source), str(destination))
+        else:
+            os.link(source, destination)
 
 
-def native_environment(profile):
-    environment = {k: v for k, v in os.environ.items() if not provider_key(k)}
-    environment.pop("CLAUDE_CONFIG_DIR", None)
-    if ROOT != Path.home() / ".claude":
-        environment["CLAUDE_CONFIG_DIR"] = str(ROOT)
-    account = re.fullmatch(r"settings\.json\.CLAUDE\.([a-z0-9_-]+)\.bak", profile.name)
-    if account:
-        directory = ROOT / "accounts" / "claude" / account[1]
-        if not directory.is_dir():
-            raise ValueError("No existe el directorio de sesión de esa cuenta Claude")
-        ensure_native_links(directory)
+def prepare_claude_directory(directory):
+    """An isolated Claude account: its own login and history, everything else shared."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    own, servers = existing_json(directory / ".claude.json"), load_json(global_config()).get("mcpServers")
+    if servers and "mcpServers" not in own:
+        write_json(directory / ".claude.json", {**own, "mcpServers": servers})
+    for name in SHARED_RESOURCES:
+        source, destination = ROOT / name, directory / name
+        if source.exists() and not destination.exists() and not destination.is_symlink():
+            link(source, destination)
+
+
+def claude_environment(login):
+    """The environment of a Claude process on that login, without this shell's provider variables."""
+    environment = {k: v for k, v in os.environ.items() if not provider_key(k) and k != "CLAUDE_CONFIG_DIR"}
+    directory = claude_store(login)
+    if directory != ROOT:
+        prepare_claude_directory(directory)
+        write_json(directory / "settings.json", {**existing_json(LIVE), "model": starting_model(login)})
+    # Naming the default directory would make Claude look for .claude.json inside it.
+    if directory != Path.home() / ".claude":
         environment["CLAUDE_CONFIG_DIR"] = str(directory)
+    if ROOT != Path.home() / ".claude":
+        environment["CSW_CONFIG_DIR"] = str(ROOT)
     return environment
 
 
-def ensure_native_links(directory):
-    for name in SHARED_RESOURCES:
-        source = ROOT / name
-        destination = directory / name
-        if source.exists() and not destination.exists() and not destination.is_symlink():
-            destination.symlink_to(source, target_is_directory=source.is_dir())
+# --- Codex and Cursor accounts: one claude-code-proxy each ---------------------------------------
+
+@functools.cache
+def portable_module():
+    return support_module("portable")
 
 
-def prepare_native_account(slug, target):
-    directory = ROOT / "accounts" / "claude" / slug
-    directory.mkdir(mode=0o700, parents=True)
-    write_json(directory / "settings.json", merge_provider(read_json(LIVE), target))
-    ensure_native_links(directory)
-    # Copy only personal MCP definitions; account metadata and tokens stay isolated.
-    global_config = ROOT.parent / ".claude.json"
-    if global_config.is_file():
-        mcp = read_json(global_config).get("mcpServers")
-        if mcp:
-            write_json(directory / ".claude.json", {"mcpServers": mcp})
+def systemctl(*args, check=False, capture_output=False):
+    return portable_module().systemctl(list(args), ROOT, CONFIG_ROOT, check=check, capture_output=capture_output)
 
 
-def login(value, device=None, browser=False):
-    with account_lock(resolve(value)):
-        return perform_login(value, device, browser)
+def answers(url, timeout=2.0):
+    """Whether a local service is up."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url + "/healthz", timeout=timeout) as response:
+            return json.load(response).get("ok") is True
+    except (OSError, ValueError):
+        return False
 
 
-def perform_login(value, device=None, browser=False):
-    profile = resolve(value)
-    target = read_json(profile)
-    backend = provider(target).lower()
-    if device and browser:
-        raise ValueError("Elige solo un modo de login: dispositivo o navegador")
-    if backend == "claude sub" and not device:
-        result = subprocess.call([CLAUDE_BIN, "--setting-sources", "", "auth", "login", "--claudeai"],
-                                 env=native_environment(profile))
-        if result == 0 and profile.name == active():
-            switch(value)
-        return result
-    if backend not in ("codex", "cursor") or (device and backend != "codex"):
-        raise ValueError("Login del proxy: codex o cursor; dispositivo solo para Codex")
-    _, environment, unit = proxy_context(target)
-    # Codex defaults to OAuth device code: short URL + one-time code. Browser
-    # callback login remains available only when the operator asks for it.
-    auth_command = "device" if backend == "codex" and not browser else "login"
-    result = subprocess.call(["claude-code-proxy", backend, "auth", auth_command], env=environment)
+def account_proxy(path):
+    """Address, environment and service of an account's proxy."""
+    directory, unit = account_directory(path)
+    environment = {**os.environ, "CCP_CONFIG_DIR": str(directory)}
+    for key in ("CCP_CURSOR_AUTH_TOKEN", "CURSOR_AUTH_TOKEN"):  # another account's, from this shell
+        environment.pop(key, None)
+    return read_json(path)["env"]["ANTHROPIC_BASE_URL"], environment, unit
+
+
+def authenticated(backend, environment):
+    return subprocess.run(["claude-code-proxy", backend, "auth", "status"],
+                          capture_output=True, timeout=20, env=environment).returncode == 0
+
+
+def check_proxy(path):
+    """Have an account's proxy signed in and running; the other providers need nothing."""
+    if provider(path) not in ("Codex", "Cursor"):
+        return
+    url, environment, unit = account_proxy(path)
+    if not authenticated(provider(path).lower(), environment):
+        raise ValueError(f"Falta iniciar sesión: csw login {profile_label(path)}")
+    if not answers(url):
+        systemctl("start", unit, check=True)
+        deadline = time.time() + 6
+        while not answers(url, 0.5):
+            if time.time() > deadline:
+                raise ValueError(f"El proxy de {profile_label(path)} no responde; mira csw doctor")
+            time.sleep(0.1)
+
+
+# --- account operations --------------------------------------------------------------------------
+
+def keep_claude_model(settings):
+    """Remember the Claude model new sessions started with, to go back to it."""
+    login, model = claude_login(), settings.get("model")
+    if login and model and is_claude(model):
+        write_json(login, {"env": {}, "model": model})
+
+
+def switch(value):
+    """csw <account>: the Claude login in use, or the account whose model new sessions start with."""
+    path, previous = resolve(value), claude_login()
+    claude = provider(path) == "Claude"
+    if not claude:
+        require_router()
+        check_proxy(path)
+
+    def change(settings):
+        keep_claude_model(settings)
+        if claude:
+            select_claude_login(path)
+        else:
+            write_json(path, {**read_json(path), "used": time.time()})
+        settings["model"] = starting_model(path)
+    update_settings(change)
+    print(f"Las sesiones nuevas arrancan con {starting_model(path)} ({profile_label(path)}). En una abierta, elígelo con /model.")
+    if claude and path != previous:
+        print("Las abiertas que usen Claude pasan a esta cuenta en unos segundos.")
+
+
+def show_list():
+    login, paths = claude_login(), profiles()
+    if not paths:
+        print("Sin cuentas todavía. Inicia sesión en Claude Code (claude y luego /login), o añade una: csw add <proveedor> <nombre>")
+        return
+    current = load_json(LIVE).get("model") or "default"
+    selected = (find_model(current) or [login])[0]
+    width = max(len(profile_label(path)) for path in paths)
+    for number, path in enumerate(paths, 1):
+        mark, model = (">", current) if path == selected else (" ", starting_model(path))
+        print(f"{mark} {number:>2}  {profile_label(path):<{width}}  {model}")
+    print("> es la cuenta con la que arrancan las sesiones nuevas; dentro, /model cambia al modelo de cualquiera.")
+    for name in dict.fromkeys(map(provider, paths)):
+        serving = [login] if name == "Claude" else other_accounts(name)
+        if serving[0] not in (selected, None) and (name == "Claude" or len(serving) > 1):
+            print(f"Los modelos de {name} van con {profile_label(serving[0])}.")
+
+
+def doctor():
+    """One line per account: what it is missing and the command that fixes it."""
+    paths, problems = profiles(), 0
+    width = max((len(profile_label(path)) for path in paths), default=0)
+    for path in paths:
+        label, fix = profile_label(path), ""
+        try:
+            if provider(path) == "Claude":
+                store = load_json(claude_store(path) / ".credentials.json").get("claudeAiOauth")
+                state = "login presente"
+                if not (isinstance(store, dict) and (store.get("accessToken") or store.get("refreshToken"))):
+                    fix = f"falta el login: csw login {label}"
+            elif provider(path) in ("Codex", "Cursor"):
+                url, environment, _ = account_proxy(path)
+                state = "login presente; proxy " + ("activo" if answers(url) else "parado (arranca solo al usarla)")
+                if not authenticated(provider(path).lower(), environment):
+                    fix = f"falta el login: csw login {label}"
+            else:
+                state = "clave guardada"
+                if not read_json(path).get("env", {}).get("ANTHROPIC_AUTH_TOKEN"):
+                    fix = f"falta la clave: csw remove {label} y vuelve a añadirla"
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            fix = str(error)
+        problems += bool(fix)
+        print(f"{'!!' if fix else 'ok'}  {label:<{width}}  {fix or state}")
+    router("status")
+    print("Comprobación local: no mira la cuota ni si el proveedor responde.")
+    return 1 if problems or not paths else 0
+
+
+def init():
+    """After installing or updating: register Claude Code's own login and bring settings.json up to date."""
+    if claude_login() is None:
+        print("Falta iniciar sesión en Claude Code: abre claude y escribe /login. csw registrará esa cuenta por sí solo.")
+        return 0
+    for unit in {account_directory(path)[1] for path in other_accounts()} - {None}:
+        systemctl("stop", unit)  # the next request starts it again, on the version just installed
+    if router_key():
+        router("restart")
+    elif "CSW_PROFILE" in (load_json(LIVE).get("env") or {}) and other_accounts():
+        router("on")  # versions where the router was optional
+    renew_models()
+    show_list()
+    return 0
+
+
+def offer(path):
+    """Add a new account's models to /model."""
+    require_router()
+    try:
+        models(path, refresh=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"csw: {profile_label(path)} no da su lista de modelos ({error}); si es una clave, comprueba que sea la correcta", file=sys.stderr)
+    update_settings()
+    print(f"Lista: {profile_label(path)}. Sus modelos ya salen en /model; para abrir una sesión con ella: csw run {profile_label(path)}")
+
+
+def add_account(backend, slug, browser=False):
+    name = {name.lower(): name for name in PROVIDERS}.get(backend)
+    if not name or not SLUG.fullmatch(slug):
+        raise ValueError(f"Usa csw add {'|'.join(PROVIDERS).lower()} <nombre>; el nombre, en minúsculas, números, guion o guion bajo")
+    claude_login()  # one made without csw takes its name first
+    path = ROOT / f"settings.json.{name.upper()}.{slug}.bak"
+    directory = account_directory(path)[0]
+    if path.exists() or (directory and directory.exists()):
+        raise ValueError(f"Ya existe {backend}:{slug}. Para renovar su login: csw login {backend}:{slug}")
+    url, model = PROVIDERS[name]
+    env = {}
+    if url:
+        key = getpass.getpass(f"Clave API de {name}: ").strip()
+        if not key:
+            raise ValueError("Clave vacía; no se ha creado la cuenta")
+        env = {"ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": key}
+    elif name == "Claude":
+        prepare_claude_directory(directory)
+    else:
+        configured = [*(CONFIG_ROOT / "accounts").glob("*/config.json"), *(ROOT / "removed-accounts").glob("*/account/config.json")]
+        reserved = {load_json(p).get("port") for p in configured}
+        for port in range(18770, 18870):
+            with socket.socket() as listener, contextlib.suppress(OSError):
+                if port not in reserved:
+                    listener.bind(("127.0.0.1", port))
+                    break
+        else:
+            raise ValueError("No quedan puertos disponibles para otra cuenta")
+        directory.mkdir(mode=0o700, parents=True)
+        write_json(directory / "config.json", {"bindAddress": "127.0.0.1", "port": port, "aliasProvider": "codex"})
+        env = {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}", "ANTHROPIC_AUTH_TOKEN": "unused"}
+    write_json(path, {"env": env, "model": model})
+    if url:
+        offer(path)
+        return 0
+    print(f"Cuenta creada: {backend}:{slug}. Si interrumpes el login, repítelo con csw login {backend}:{slug}")
+    return login(profile_label(path), browser)
+
+
+def login(value, browser=False):
+    path = resolve(value)
+    backend = provider(path).lower()
+    if backend not in ("claude", "codex", "cursor"):
+        raise ValueError(f"{profile_label(path)} usa una clave API: para cambiarla, csw remove {profile_label(path)} y vuelve a añadirla")
+    with account_lock(path):
+        if backend == "claude":
+            result = subprocess.call([CLAUDE_BIN, "--setting-sources", "", "auth", "login", "--claudeai"],
+                                     env=claude_environment(path))
+        else:
+            _, environment, unit = account_proxy(path)
+            # Codex shows a short address and a one-time code, unless the browser is asked for.
+            method = "device" if backend == "codex" and not browser else "login"
+            result = subprocess.call(["claude-code-proxy", backend, "auth", method], env=environment)
+            if result == 0:
+                systemctl("enable", "--now", unit, check=True)
     if result == 0:
-        subprocess.run(["systemctl", "--user", "enable", "--now", unit], check=True)
-        print(f"Cuenta lista. Para seleccionarla: csw {value}")
+        if backend != "claude":
+            offer(path)
+        elif claude_login() is None:
+            switch(value)
+        else:
+            print(f"Lista: {profile_label(path)}." + ("" if path == claude_login() else f" Para usarla: csw {profile_label(path)}"))
     return result
 
 
-def account_seed(backend):
-    primary = ROOT / ALIASES.get(backend, "")
-    return read_json(primary) if primary.is_file() else copy.deepcopy(ACCOUNT_TEMPLATES[backend])
+def rename_account(value, slug):
+    path = resolve(value)
+    if not SLUG.fullmatch(slug):
+        raise ValueError("El nombre, en minúsculas, números, guion o guion bajo")
+    if provider(path) in ("Codex", "Cursor"):
+        # ponytail: their login directory, port and service carry the name; remove and add instead.
+        raise ValueError("Las cuentas de Codex y Cursor no se renombran: su login y su servicio llevan el nombre")
+    new = ROOT / f"settings.json.{provider(path).upper()}.{slug}.bak"
+    directory, target = account_directory(path)[0], account_directory(new)[0]
+    if new.exists() or (target and target.exists()):
+        raise ValueError(f"Ya existe {profile_label(new)}")
+    with account_lock(path, exclusive=True):
+        in_use = path == claude_login()
+        move_all([(directory, target), (model_cache(path), model_cache(new)), (path, new)])
+        if in_use:
+            atomic_write(ROOT / ".claude-login", new.name + "\n")
+    print(f"Renombrada: {profile_label(new)}")
 
 
-def add_account(backend, slug, device=None, browser=False):
-    if backend not in ("codex", "cursor", "claude", "glm", "deepseek", "orcarouter") or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", slug):
-        raise ValueError("Usa csw add codex|cursor|claude|glm|deepseek|orcarouter nombre; nombre en minúsculas, números, guion o guion bajo")
-    if device and browser:
-        raise ValueError("Elige solo un modo de login: dispositivo o navegador")
-    if device and backend != "codex":
-        raise ValueError("--device solo está disponible para Codex")
-    if browser and backend not in ("codex", "cursor", "claude"):
-        raise ValueError("--browser solo está disponible para Claude, Codex o Cursor")
-    directory = CONFIG_ROOT / "accounts" / f"{backend}-{slug}"
-    profile = profile_path(f"settings.json.{backend.upper()}.{slug}.bak")
-    if backend in ("claude", "glm", "deepseek", "orcarouter"):
-        if profile.exists() or (backend == "claude" and (ROOT / "accounts" / "claude" / slug).exists()):
-            raise ValueError(f"La cuenta ya existe: {backend}:{slug}")
-        target = merge_provider({}, account_seed(backend))
-        if backend != "claude":
-            key = getpass.getpass(f"Clave API de {backend} ({slug}): ").strip()
-            if not key:
-                raise ValueError("Clave vacía; no se ha creado la cuenta")
-            target["env"]["ANTHROPIC_AUTH_TOKEN"] = key
-        with locked():
-            if profile.exists():
-                raise ValueError("La cuenta ya existe")
-            if backend == "claude":
-                prepare_native_account(slug, target)
-            write_json(profile, target)
-            set_name(profile, f"{backend.title()} ({slug})")
-        print(f"Cuenta creada: {backend}:{slug}. Para abrirla: csw run {backend}:{slug}")
-        return login(f"{backend}:{slug}", browser=browser) if backend == "claude" else 0
-    with locked():
-        if directory.exists() or profile.exists():
-            raise ValueError(f"La cuenta ya existe. Usa csw login {backend}:{slug}")
-        base = account_seed(backend)
-        reserved = {read_json(p).get("port") for p in (CONFIG_ROOT / "accounts").glob("*/config.json")}
-        for port in range(18766, 18866):
-            if port in reserved:
-                continue
-            with socket.socket() as listener:
-                try:
-                    listener.bind(("127.0.0.1", port))
-                    break
-                except OSError:
-                    continue
-        else:
-            raise ValueError("No quedan puertos disponibles para nuevas cuentas")
-        directory.mkdir(mode=0o700, parents=True)
-        write_json(directory / "config.json", {"bindAddress": "127.0.0.1", "port": port, "aliasProvider": "codex"})
-        target = merge_provider({}, base)
-        target["env"]["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
-        write_json(profile, target)
-        set_name(profile, f"{backend.title()} ({slug})")
-    print(f"Cuenta creada: {backend}:{slug}. Cada cuenta conserva su login y su proxy.")
-    suffix = " --browser" if backend == "codex" and browser else ""
-    print(f"Si interrumpes el login: csw login {backend}:{slug}{suffix}")
-    return login(f"{backend}:{slug}", device=device, browser=browser)
-
-
-def launch_claude(args):
-    """Normal shell launch: user settings remain the live source of the route."""
-    forwarded = args[1:] if args and args[0] == "--" else args
-    if forwarded and forwarded[0] == "auth":
-        return run_claude(["--", *forwarded])
-    environment = {k: v for k, v in os.environ.items() if not provider_key(k)}
-    environment["CLAUDE_CONFIG_DIR"] = str(ROOT)
-    for key in ("CSW_HOT_ID", "CSW_HOT_REVISION"):
-        environment.pop(key, None)
-    environment.pop("CSW_SHARED_DISABLED", None)
-    local = bool(forwarded and forwarded[0] in (
-        "mcp", "plugin", "plugins", "doctor", "update", "upgrade", "install", "agents", "auth",
-        "attach", "logs", "respawn", "rm", "stop", "kill", "project", "gateway", "import",
-        "auto-mode", "setup-token", "ultrareview"))
-    if not local and not any(arg in ("--version", "-v", "--help", "-h") for arg in forwarded):
-        target = read_json(LIVE)
-        model = effective_model(target)
-        for index, arg in enumerate(forwarded):
-            if arg == "--model" and index + 1 < len(forwarded):
-                model = normalize_model(forwarded[index + 1], target)
-            elif arg.startswith("--model="):
-                model = normalize_model(arg.split("=", 1)[1], target)
-        # --model determines only startup; native /model can change it afterward.
-        # It also prevents --resume from restoring a different provider's model.
-        forwarded = [*forwarded, "--model", model]
-        environment["CSW_INITIAL_MODEL"] = model
-    # No --settings snapshot or provider credentials. Claude watches ROOT itself.
-    return os.execvpe(CLAUDE_BIN, [CLAUDE_BIN, *forwarded], environment)
-
-
-def run_claude(args):
-    # The shell wrapper inserts -- so native Claude positional arguments remain untouched.
-    explicit = bool(args and args[0] != "--" and not args[0].startswith("-"))
-    profile = resolve(args[0]) if explicit else resolve(active()) if active() else None
-    forwarded = args[1:] if explicit or (args and args[0] == "--") else args
-    if forwarded and forwarded[0] == "--":
-        forwarded = forwarded[1:]
-    current = read_json(LIVE)
-    target = merge_provider(current, selected_data(profile)) if explicit else current
-    target = provider_transport(target)
-    if provider(target) == "Claude sub":
-        # Isolated native sessions own their canonical login store and renewal.
-        target.setdefault("env", {}).pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-    prefer_supported_context(target)
-    if profile is None:
-        profile = LIVE
-    environment = native_environment(profile)
-    environment["CSW_SHARED_DISABLED"] = "1"
-    if forwarded and forwarded[0] == "auth":
-        with account_lock(profile):
-            return subprocess.call([CLAUDE_BIN, "--setting-sources", "", *forwarded], env=environment)
-    if any(arg in ("--version", "-v", "--help", "-h") for arg in forwarded):
-        return subprocess.call([CLAUDE_BIN, *forwarded], env=environment)
-    forwarded, extra_settings = extract_extra_settings(forwarded)
-    model_override = None
-    for index, argument in enumerate(forwarded):
-        if argument == "--model" and index + 1 < len(forwarded):
-            forwarded[index + 1] = normalize_model(forwarded[index + 1], target)
-            model_override = forwarded[index + 1]
-        elif argument.startswith("--model="):
-            model_override = normalize_model(argument.split("=", 1)[1], target)
-            forwarded[index] = "--model=" + model_override
-    if model_override:
-        prefer_supported_context(target, model_override)
-    with account_lock(profile):
-        if not profile.exists():
-            raise ValueError("La cuenta se retiró antes de iniciar la sesión")
-        local_command = bool(forwarded and forwarded[0] in ("mcp", "plugin", "plugins", "doctor", "update"))
-        if not local_command:
-            check_proxy(target)
-            configure_model_picker(target, profile)
-        environment.update({k: str(v) for k, v in target.get("env", {}).items()})
-        environment["CSW_PROFILE"] = profile_label(profile)
-        environment["CSW_PROVIDER"] = provider(target)
-        directory = ROOT / "run-settings"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        fd, filename = tempfile.mkstemp(prefix="session-", suffix=".json", dir=directory)
-        os.close(fd)
-        snapshot = Path(filename)
+def remove_account(value):
+    """Retire an account, keeping a private copy that csw restore brings back."""
+    path = resolve(value)
+    label = profile_label(path)
+    if path == claude_login():
+        raise ValueError("Es la cuenta de Claude en uso. Cambia antes a otra con csw <cuenta>")
+    directory, unit = account_directory(path)
+    if not PROFILE.fullmatch(path.name)[2]:
+        directory = unit = None  # an account without a name shares its login and its proxy
+    selected = (find_model(load_json(LIVE).get("model")) or [None])[0] == path
+    with account_lock(path, exclusive=True):
+        root = ROOT / "removed-accounts"
+        root.mkdir(mode=0o700, exist_ok=True)
+        archive = Path(tempfile.mkdtemp(prefix=label.replace(":", "-") + "-", dir=root))
+        write_json(archive / "metadata.json", {"profile": path.name, "label": label})
         try:
-            overlay = launch_overlay(target, current)
-            overlay.update({key: value for key, value in extra_settings.items() if key != "env"})
-            overlay["env"].update(extra_settings.get("env", {}))
-            write_json(snapshot, overlay)
-            # User scope owns MCP servers, skills and agents. Keep it enabled and
-            # override only the provider, so hooks and permission lists load once.
-            return subprocess.call([CLAUDE_BIN, "--setting-sources", "user,project,local", "--settings", str(snapshot), *forwarded], env=environment)
-        finally:
-            snapshot.unlink(missing_ok=True)
+            if unit:
+                systemctl("disable", "--now", unit, check=True, capture_output=True)
+            move_all([(directory, archive / "account"), (model_cache(path), archive / "catalog.json"), (path, archive / "profile.json")])
+        except Exception:
+            if unit:
+                systemctl("enable", "--now", unit, capture_output=True)
+            raise
+    update_settings(lambda settings: settings.update(model=starting_model(claude_login()) if claude_login() else "default") if selected else None)
+    print(f"Retirada: {label}. Para recuperarla: csw restore {archive.name}")
+    print("No cancela la suscripción ni anula la clave; la copia las conserva.")
 
 
-def extract_extra_settings(args):
-    forwarded = []
-    extra = {}
-    index = 0
-    while index < len(args):
-        value = None
-        argument = args[index]
-        if argument == "--settings":
-            index += 1
-            if index >= len(args):
+def restore_account(identifier):
+    archive = ROOT / "removed-accounts" / identifier
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", identifier) or not (archive / "profile.json").is_file():
+        raise ValueError(f"No hay ninguna copia {identifier}")
+    if any((archive / name).is_symlink() for name in ("", "profile.json", "account", "metadata.json")):
+        raise ValueError("La copia contiene enlaces no admitidos")
+    path = ROOT / str(load_json(archive / "metadata.json").get("profile"))
+    match = PROFILE.fullmatch(path.name)
+    if path.parent != ROOT or not match or match[1] not in KINDS:
+        raise ValueError("La copia no es de una cuenta de csw")
+    directory, unit = account_directory(path)
+    own = (archive / "account").exists()
+    if path.exists() or own and directory.exists():
+        raise ValueError(f"Ya existe {profile_label(path)}; no se sobrescribe")
+    for target in (directory, model_cache(path)):
+        if target:
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    move_all([(archive / "account", directory), (archive / "catalog.json", model_cache(path)), (archive / "profile.json", path)])
+    if unit and own:
+        systemctl("enable", "--now", unit, capture_output=True)
+    update_settings()
+    print(f"Recuperada: {profile_label(path)}")
+
+
+# --- sessions ------------------------------------------------------------------------------------
+
+def with_model(args, account, start):
+    """--model as Claude Code needs it, or the one start() gives if the command line has none."""
+    args = list(args)
+    for index, argument in enumerate(args):
+        if argument == "--model" and index + 1 < len(args):
+            args[index + 1] = normalize_model(args[index + 1], account)
+            return args
+        if argument.startswith("--model="):
+            args[index] = "--model=" + normalize_model(argument.split("=", 1)[1], account)
+            return args
+    model = start()
+    return ["--model", model, *args] if model else args
+
+
+def with_variables(args, variables):
+    """Add variables to the --settings of a command line: they outrank those of settings.json."""
+    args, settings = list(args), {}
+    for index, argument in enumerate(args):
+        if argument == "--settings" or argument.startswith("--settings="):
+            separate = argument == "--settings"
+            if separate and index + 1 >= len(args):
                 raise ValueError("Falta el valor de --settings")
-            value = args[index]
-        elif argument.startswith("--settings="):
-            value = argument.split("=", 1)[1]
-        if value is None:
-            forwarded.append(argument)
-        else:
-            extra = json.loads(value) if value.lstrip().startswith("{") else read_json(Path(value).expanduser())
-            if not isinstance(extra, dict) or not isinstance(extra.get("env", {}), dict):
-                raise ValueError("--settings debe contener un objeto de configuración")
-        index += 1
-    return forwarded, extra
+            value = args[index + 1] if separate else argument.split("=", 1)[1]
+            settings = json.loads(value) if value.lstrip().startswith("{") else read_json(Path(value).expanduser())
+            del args[index:index + 1 + separate]
+            break
+    return ["--settings", json.dumps({**settings, "env": {**(settings.get("env") or {}), **variables}}), *args]
 
 
-def launch_overlay(target, inherited):
-    # Omitting an env key from --settings does not delete an inherited value.
-    # Empty credential values mask the previous provider without changing disk.
-    keys = {key for key in inherited.get("env", {}) if provider_key(key)}
-    keys.update(("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
-                 "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"))
-    env = {key: "" for key in keys}
-    env.update({key: value for key, value in target.get("env", {}).items() if provider_key(key)})
-    if provider(target) == "Claude sub":
-        env["ANTHROPIC_BASE_URL"] = "https://api.anthropic.com"
-    overlay = {"env": env}
-    for key in (*PROVIDER_FIELDS, "modelPicker"):
-        if key in target:
-            overlay[key] = copy.deepcopy(target[key])
-    if "apiKeyHelper" in inherited and "apiKeyHelper" not in target:
-        overlay["apiKeyHelper"] = ""
-    return overlay
+def run_claude(args, stdout=None):
+    """csw run [account] [-- options]: open Claude Code on an account, leaving the other sessions alone."""
+    named = bool(args) and not args[0].startswith("-")
+    path = resolve(args[0]) if named else require_claude_login()
+    rest = list(args[1:] if named else args)
+    if rest[:1] == ["--"]:
+        del rest[0]
+    foreign = provider(path) != "Claude"
+    login = require_claude_login() if foreign else path
+    with account_lock(path):
+        environment = claude_environment(login)
+        if not (rest and rest[0] in LOCAL_COMMANDS):
+            if foreign or router_key():
+                require_router()
+                environment.update(router_variables())
+            if foreign:
+                check_proxy(path)
 
+            def start():
+                if {"--resume", "-r", "--continue", "-c"} & set(rest):
+                    return sessions_module().model_for(api(), rest, path if named else None)
+                if foreign or named and not is_claude(load_json(LIVE).get("model")):
+                    return starting_model(path)  # the default model belongs to another account
+            rest = with_model(rest, path if foreign else None, start)
+            if foreign and "--bare" in rest:
+                # --bare never reads the Claude login. This is no secret: it tells the router which account pays.
+                rest = with_variables(rest, {"ANTHROPIC_AUTH_TOKEN": f"csw/{profile_label(path)}"})
+            elif foreign and len(other_accounts(provider(path))) > 1:
+                rest = with_variables(rest, {"ANTHROPIC_CUSTOM_HEADERS": f"X-Csw-Account: {profile_label(path)}"})
+        return run_child([CLAUDE_BIN, *rest], environment, stdout)
+
+
+def run_child(command, environment, stdout=None):
+    """Wait for Claude like exec would: Ctrl-C belongs to Claude (cancel a turn).
+
+    subprocess.call would kill Claude when Ctrl-C reached this launcher too, and exec on Windows
+    hands the console back in the middle of the session.
+    """
+    child = subprocess.Popen(command, env=environment, stdout=stdout)
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return child.wait()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+DELEGATE_PROMPT = (
+    "You are an executor. Another model planned this change and gives you only what you need. "
+    "Apply exactly the requested change, in the files it names; read what you need. "
+    "Do not refactor, rename or reformat anything else. If the request is ambiguous or impossible, "
+    "change nothing and say why. End with one line: 'OK: <what changed, file and function>' "
+    "or 'FAIL: <what blocked you and what you would need to know>'.")
+
+
+def delegate(args):
+    """Hand one self-contained code change to another account: a fresh headless Claude Code
+    session with no history, memory or hooks, that may only read and edit files.
+
+    Exit status, for the orchestrator: 0 done, 1 the change failed, 3 the account has no quota left.
+    """
+    args, model = list(args), []
+    if "--model" in args[:-1]:
+        index = args.index("--model")
+        model = args[index:index + 2]
+        del args[index:index + 2]
+    if not args:
+        raise ValueError("Usa csw delegate <cuenta> [--model <modelo>] [tarea]; sin tarea la lee de la entrada estándar")
+    task = " ".join(args[1:]) or sys.stdin.read()
+    if not task.strip():
+        raise ValueError("Falta la tarea")
+    # --bare drops CLAUDE.md, memory and hooks, but never reads the login of a Claude subscription.
+    bare = [] if provider(resolve(args[0])) == "Claude" else ["--bare"]
+    with tempfile.TemporaryFile() as output:
+        status = run_claude([args[0], "--", *bare, "-p", task, "--tools", "Read,Edit,Write,Grep,Glob",
+                             "--permission-mode", "acceptEdits", "--no-session-persistence", *model,
+                             "--output-format", "json", "--append-system-prompt", DELEGATE_PROMPT], stdout=output)
+        output.seek(0)
+        raw = output.read().decode("utf-8", "replace")
+    return report_delegate(raw, status)
+
+
+def report_delegate(raw, status):
+    try:
+        data = json.loads(raw)
+        data = data[-1] if isinstance(data, list) else data
+        answer = str(data["result"]).strip()
+    except (ValueError, KeyError, TypeError, IndexError):
+        print(f"FAIL: el ejecutor no respondió (código {status}). {raw.strip()[-500:]}")
+        return 1
+    print(answer)
+    denied = sorted({str((d.get("tool_input") or {}).get("file_path") or d.get("tool_name"))
+                     for d in data.get("permission_denials") or []})
+    if denied:
+        print(f"FAIL: no pudo editar {', '.join(denied)} (carpeta protegida o fuera de la actual)")
+    used = data.get("modelUsage") or {}
+    read = sum(m.get("inputTokens", 0) + m.get("cacheCreationInputTokens", 0) for m in used.values())
+    cached = sum(m.get("cacheReadInputTokens", 0) for m in used.values())
+    written = sum(m.get("outputTokens", 0) for m in used.values())
+    print(f"[{', '.join(used) or 'modelo desconocido'} · {data.get('num_turns', '?')} turnos · "
+          f"{read} tokens leídos, {cached} de caché, {written} escritos]")
+    if data.get("is_error") and (data.get("api_error_status") == 429 or re.search(r"hit your .*limit|usage limit", answer)):
+        print("SIN CUOTA: esta cuenta no puede seguir ahora; usa otra o espera a la hora indicada")
+        return 3
+    last = answer.splitlines()[-1].strip("*` ") if answer else ""
+    return 1 if status or data.get("is_error") or denied or last.startswith("FAIL") else 0
+
+
+ORCHESTRATOR = "gpt-6.3-astra"  # the model with persistent mode, which only Codex itself can drive
+# Older versions accept the setting, show it, and silently work at medium effort instead.
+PERSISTENT_CODEX = (0, 177, 3)
+
+
+def authorized_executors(folder):
+    """Ask the owner which accounts may receive this project's code.
+
+    Codex's reviewer blocks sending a private project to another company unless its owner
+    named the destination; a general "delegate" or "go on" is not enough, and rightly so.
+    """
+    rows = [f"{profile_label(path)} ({provider(path)}, modelo {starting_model(path)})" for path in profiles()]
+    print(f"El orquestador enviará órdenes y código de {folder} a las cuentas que elijas:")
+    for number, row in enumerate(rows, 1):
+        print(f"  {number}. {row}")
+    print("No incluyas proveedores que no deban ver este proyecto (por ejemplo, si tiene datos de un cliente).")
+    answer = input("Números separados por espacios, o t para todas (vacío = cancelar): ").strip().lower()
+    if answer in ("t", "todas"):
+        return rows
+    chosen = [int(n) for n in re.findall(r"\d+", answer)]
+    if any(not 1 <= n <= len(rows) for n in chosen):
+        raise ValueError("Número de cuenta inválido")
+    return [rows[n - 1] for n in dict.fromkeys(chosen)]
+
+
+def orchestrate(args):
+    """GPT-6.3 Astra in persistent mode, in Codex CLI, directing executors through csw delegate.
+
+    --approve-for-me keeps Codex's sandbox on the current folder and has its reviewer decide
+    each command that must leave it (csw delegate needs the network), so hours pass unattended
+    without a standing exception in the user's Codex rules.
+    """
+    codex = shutil.which("codex")
+    if not codex:
+        raise ValueError("Falta Codex CLI: instálalo e inicia sesión con tu cuenta de ChatGPT (codex login)")
+    shown = subprocess.run([codex, "--version"], capture_output=True, text=True, timeout=30).stdout
+    version = re.search(r"(\d+)\.(\d+)\.(\d+)", shown)
+    if not version or tuple(map(int, version.groups())) < PERSISTENT_CODEX:
+        raise ValueError(f"Tu Codex ({version[0] if version else 'versión desconocida'}) no tiene el modo persistente: "
+                         f"necesita la {'.'.join(map(str, PERSISTENT_CODEX))} o posterior. Actualízalo con: codex update")
+    here = Path.cwd()
+    if here in (Path.home(), Path(here.anchor)):
+        raise ValueError("Entra antes en la carpeta del proyecto (o crea una): el orquestador puede "
+                         f"modificar todo lo que haya en la carpeta actual, y ahora es {here}")
+    skills = Path.home() / ".agents/skills"
+    skills.mkdir(parents=True, exist_ok=True)
+    for name in ("orquestar", "delegar"):
+        if (ROOT / "skills" / name).is_dir() and not (skills / name).exists():
+            link(ROOT / "skills" / name, skills / name)
+    # That model has no Daybreak, and refuses to start when the user's config.toml turns it on.
+    options = ["-m", ORCHESTRATOR, "-c", "model_reasoning_effort=persistent", "-c", "daybreak=false", "--approve-for-me"]
+    resume = args[:1] == ["--continue"]
+    task = " ".join(args[1:] if resume else args)
+    allowed = authorized_executors(here)
+    if not allowed:
+        print("Cancelado: sin ninguna cuenta autorizada no hay quien programe.")
+        return 0
+    accounts = (f" Autorizo expresamente a enviar las órdenes y el código de {here}, con csw delegate, a estas cuentas "
+                f"y a ninguna otra: {'; '.join(allowed)}.")
+    if resume:
+        command = [codex, "resume", "--last", *options,
+                   "$orquestar Sigue donde lo dejaste: lee .orquesta/PLAN.md y .orquesta/REGISTRO.md. " + task + accounts]
+    else:
+        command = [codex, *options, "$orquestar " + (task or "Pregúntame qué quiero construir y prepara el plan.") + accounts]
+    return run_child(command, os.environ.copy())
+
+
+def status_line(payload):
+    """Account, model and context of a session, for Claude Code's statusLine."""
+    model = str((payload.get("model") or {}).get("id") or "sin modelo")
+    found = find_model(model)
+    parts = [profile_label(found[0]) if found else "claude", bare_model(model)]
+    window = (payload.get("context_window") or {}).get("context_window_size")
+    if isinstance(window, (int, float)) and window > 0:
+        parts.append(window_label({"window": int(window)}))
+    return "".join(c for c in " · ".join(parts) if c.isprintable())
+
+
+# --- command line --------------------------------------------------------------------------------
 
 def support_module(name):
-    # Search order: CSW_MODULES_DIR, ./modules next to this script, then the
-    # user install location (~/.local/share/csw) that install.sh creates.
-    candidates = [os.environ.get("CSW_MODULES_DIR"),
-                  str(Path(__file__).resolve().parent / "modules"),
+    # Search order: CSW_MODULES_DIR, ./modules next to this script, then where the installers put them.
+    candidates = [os.environ.get("CSW_MODULES_DIR"), str(Path(__file__).resolve().parent / "modules"),
                   str(Path.home() / ".local/share/csw")]
-    filename = next((Path(base, name + ".py") for base in candidates
-                     if base and Path(base, name + ".py").is_file()),
-                    Path.home() / f".local/share/csw/{name}.py")
+    filename = next(path for path in (Path(base, name + ".py") for base in candidates if base) if path.is_file())
     spec = importlib.util.spec_from_file_location(f"csw_{name}", filename)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def hot_module():
-    return support_module("hot")
-
-
 def ui_module():
     return support_module("ui")
 
 
-def shared_module():
-    return support_module("shared")
+def sessions_module():
+    return support_module("sessions")
+
+
+def api():
+    """What the modules see of this file."""
+    return types.SimpleNamespace(**globals())
 
 
 def main(args):
-    if not args or args[0] == "menu":
+    command, rest = (args[0], args[1:]) if args else ("", [])
+    if not command or command == "menu":
         if sys.stdin.isatty():
-            return ui_module().home(types.SimpleNamespace(**globals()))
+            return ui_module().home(api())
         show_list()
-    elif args[0] in ("help", "-h", "--help"):
-        if args[1:] not in ([], ["--all"]):
-            raise ValueError("Usa csw help para empezar o csw help --all para todos los comandos")
-        ui_module().help_text(full="--all" in args)
-    elif args[0] == "hot":
-        return hot_module().main(types.SimpleNamespace(**globals()), args[1:])
-    elif args[0] in ("list", "l"):
-        show_list("--all" in args)
-    elif args[0] == "active":
-        data = read_json(LIVE)
-        prefer_supported_context(data)
-        print(f"Perfil: {profile_label(ROOT / active()) if active() else 'sin marcar'}\nProveedor: {provider(data)}\nModelo principal: {effective_model(data)}")
-        env = data.get("env", {})
-        print(f"Contexto documentado/configurado: {context_label(effective_model(data), data)}\nVentana de compactación: {env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'automática nativa')} tokens (Claude reserva su margen interno)")
-        subagents = env.get("CLAUDE_CODE_SUBAGENT_MODEL")
-        subagents = "heredan el /model y /effort vivos de la sesión" if subagents in (None, "", "inherit") else subagents
-        print(f"Modelo auxiliar: {env.get('ANTHROPIC_SMALL_FAST_MODEL', 'predeterminado del proveedor')}\nSubagentes nuevos: {subagents}")
-        print("Configuración compartida de settings.json; el modelo de cada sesión aparece en su barra de estado.")
-    elif args[0] == "models":
-        values = [a for a in args[1:] if a != "--refresh"]
-        if len(values) > 1:
-            raise ValueError("Usa csw models [perfil] [--refresh]")
-        print_models(resolve(values[0] if values else active()), "--refresh" in args)
-    elif args[0] == "model" and len(args) in (2, 3):
-        select_model(args[1], args[2] if len(args) == 3 else None)
-    elif args[0] in ("remove", "rm") and len(args) == 2:
-        remove_account(args[1])
-    elif args[0] == "restore" and len(args) == 2:
-        restore_account(args[1])
-    elif args[0] == "statusline":
-        payload = json.load(sys.stdin)
-        try:
-            shared_module().observe_model(types.SimpleNamespace(**globals()), payload)
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass  # Optional telemetry must not break the user's status line.
-        print(status_model(payload))
-    elif args[0] == "shared-hook":
-        try:
-            print(json.dumps(shared_module().hook(types.SimpleNamespace(**globals()), json.load(sys.stdin))))
-        except Exception as error:
-            print(f"csw: {error}", file=sys.stderr)
-            return 2  # Claude blocking-hook status; no accidental provider request.
-    elif args[0] == "inherit-hook":
-        try:
-            print(json.dumps(shared_module().inherit_tool(types.SimpleNamespace(**globals()), json.load(sys.stdin))))
-        except Exception as error:
-            print(f"csw: no se pudo aplicar la herencia: {error}", file=sys.stderr)
-            return 2  # Fail closed: never run a workflow with silently wrong routing.
-    elif args[0] == "doctor":
+    elif command in ("help", "-h", "--help"):
+        print(ui_module().HELP)
+    elif command in ("hook", "shared-hook", "inherit-hook"):  # the last two, from sessions opened before an update
+        if not sys.stdin.isatty():
+            sys.stdin.read()
+        if not ensure_router():
+            print("csw: el enrutador no arranca. Prueba csw router restart, o csw router off para seguir solo con Claude", file=sys.stderr)
+            return 2
+    elif command == "statusline":
+        print(status_line(json.load(sys.stdin)))
+    elif command == "list" and not rest:
+        show_list()
+    elif command == "run":
+        return run_claude(rest)
+    elif command == "launch":  # the shell wrapper of older versions
+        return run_child([CLAUDE_BIN, *(rest[1:] if rest[:1] == ["--"] else rest)], os.environ.copy())
+    elif command in ("open", "sessions"):
+        return sessions_module().main(api(), args)
+    elif command == "delegate":
+        return delegate(rest)
+    elif command == "orchestrate":
+        return orchestrate(rest)
+    elif command == "router" and len(rest) <= 1:
+        router(*rest)
+    elif command == "models" and rest and set(rest[1:]) <= {"--refresh"}:
+        print_models(rest[0], "--refresh" in rest)
+    elif command == "model" and len(rest) in (1, 2):
+        select_model(*rest)
+    elif command in ("add", "login") and len(rest) - ("--browser" in rest) == (2 if command == "add" else 1):
+        names = [argument for argument in rest if argument != "--browser"]
+        return (add_account if command == "add" else login)(*names, browser="--browser" in rest)
+    elif command == "rename" and len(rest) == 2:
+        rename_account(*rest)
+    elif command in ("remove", "rm") and len(rest) == 1:
+        remove_account(rest[0])
+    elif command == "restore" and len(rest) == 1:
+        restore_account(rest[0])
+    elif command == "init" and not rest:
+        return init()
+    elif command == "doctor" and not rest:
         return doctor()
-    elif args[0] == "run":
-        return run_claude(args[1:])
-    elif args[0] == "launch":
-        return launch_claude(args[1:])
-    elif args[0] == "monitor":
-        target = read_json(LIVE)
-        url = target.get("env", {}).get("ANTHROPIC_BASE_URL", "")
-        if not str(url).startswith("http://127.0.0.1:"):
-            url = "http://127.0.0.1:18765"
-        return subprocess.call(["claude-code-proxy", "monitor", "--url", url])
-    elif args[0] == "add" and len(args) in (3, 4):
-        option = args[3] if len(args) == 4 else None
-        if option not in (None, "--device", "--browser"):
-            raise ValueError("Opción inválida; Codex usa dispositivo por defecto o --browser")
-        return add_account(args[1], args[2], device=option == "--device", browser=option == "--browser")
-    elif args[0] == "login" and len(args) in (2, 3):
-        option = args[2] if len(args) == 3 else None
-        if option not in (None, "--device", "--browser"):
-            raise ValueError("Opción inválida; Codex usa dispositivo por defecto o --browser")
-        with account_lock(resolve(args[1])):
-            return login(args[1], device=option == "--device", browser=option == "--browser")
-    elif args[0] == "name" and len(args) >= 3:
-        with locked():
-            set_name(resolve(args[1]), " ".join(args[2:]))
-    elif args[0] == "save" and len(args) >= 2:
-        path = profile_path(args[1] if args[1].startswith("settings.json.") else "settings.json." + args[1])
-        label = " ".join(args[2:]) or args[1]
-        if any(c in label for c in "\t\r\n"):
-            raise ValueError("La etiqueta debe ser una línea de texto")
-        with locked():
-            if path.exists():
-                raise ValueError("El perfil ya existe; elige otro nombre")
-            if ACTIVE.is_symlink() or NAMES.is_symlink():
-                raise ValueError("El registro de perfiles no debe ser un enlace simbólico")
-            write_json(path, read_json(LIVE))
-            set_name(path, label)
-            atomic_write(ACTIVE, path.name + "\n")
-        print(f"Guardado: {path.name}")
-    elif len(args) == 1:
-        switch(args[0])
+    elif not rest:
+        switch(command)
     else:
-        raise ValueError("Uso inválido; consulta csw help")
+        raise ValueError("No entiendo la orden; consulta csw help")
     return 0
 
 
