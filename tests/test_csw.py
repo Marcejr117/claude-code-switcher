@@ -1,4 +1,5 @@
 """csw itself. Temporary accounts only: no provider, login, service or program of this machine is touched."""
+import concurrent.futures
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -34,9 +35,14 @@ class Accounts(unittest.TestCase):
                             "CODEX_CONFIG": root / "config.toml", "CODEX_CATALOG": root / "models_cache.json"}.items():
             self.enterContext(patch.object(csw, name, value))
         self.enterContext(patch.dict(os.environ, {"ANTHROPIC_API_KEY": "of-this-shell", "CLAUDE_CONFIG_DIR": "/of/this/shell"}))
-        self.services = []
-        self.enterContext(patch.object(csw, "systemctl", side_effect=lambda *args, **_: self.services.append(args)))
-        self.enterContext(patch.object(csw, "answers", return_value=True))
+        self.services, self.router_up = [], False
+
+        def systemctl(*args, **_):
+            self.services.append(args)
+            if args[-1] == csw.ROUTER_UNIT and (args[0] in ("start", "stop") or "--now" in args):
+                self.router_up = args[0] in ("start", "enable")
+        self.enterContext(patch.object(csw, "systemctl", side_effect=systemctl))
+        self.enterContext(patch.object(csw, "answers", side_effect=lambda url, *_: self.router_up if str(csw.ROUTER_PORT) in url else True))
         self.enterContext(patch.object(csw, "authenticated", return_value=True))
         self.programs = self.enterContext(patch.object(csw.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")))
         self.enterContext(patch.object(csw.urllib.request, "urlopen", side_effect=urllib.error.URLError("no network in tests")))
@@ -171,7 +177,7 @@ class ModelsTest(Accounts):
             rows = csw.models(path, refresh=True)
         self.assertEqual([(csw.model_id(row), row["label"], csw.window_label(row)) for row in rows],
                          [("orcarouter/auto", "orcarouter/auto", "sin verificar"), ("big[1m]", "Big one", "1M"), ("known", "known", "262K")])
-        self.assertEqual(request.call_args.args[0].headers, {"Authorization": "Bearer orca-key"})
+        self.assertEqual((request.call_args.args[0].headers, request.call_args.args[0].unredirected_hdrs), ({}, {"Authorization": "Bearer orca-key"}))
 
     def test_cursor_receives_only_the_access_token_and_never_in_its_arguments(self):
         path = self.account("CURSOR.main", {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18772"}, "model": "cursor:composer"})
@@ -236,6 +242,7 @@ class RouterTest(Accounts):
         before = csw.LIVE.read_bytes()
         with patch.object(csw, "ensure_router", return_value=False), self.assertRaisesRegex(ValueError, "no se ha cambiado nada"):
             self.csw("router", "on")
+        self.assertEqual(self.services, [])  # nor does it start with the computer
         for path in (csw.ROOT / "settings.json.CLAUDE.main.bak", csw.ROOT / ".credentials.json"):
             path.unlink()
         with self.assertRaisesRegex(ValueError, "/login"):
@@ -313,8 +320,8 @@ class RouterTest(Accounts):
         for name in ("hook", "shared-hook", "inherit-hook"):  # sessions opened before the update use the old names
             self.assertEqual(self.csw(name, stdin="{}"), (0, ""))
         self.assertEqual(self.services, [])
-        with patch.object(csw, "answers", side_effect=[False, False, False, True]):
-            self.assertEqual(self.csw("hook", stdin="{}"), (0, ""))
+        self.router_up = False
+        self.assertEqual(self.csw("hook", stdin="{}"), (0, ""))
         self.assertEqual(self.services, [("start", csw.ROUTER_UNIT)])
         with patch.object(csw, "answers", return_value=False), patch.object(csw.time, "time", side_effect=range(0, 1000, 5)):
             status, text = self.csw("hook", stdin="{}")
@@ -327,10 +334,12 @@ class RouterTest(Accounts):
         self.assertIn("apagado", self.csw("router")[1])
         self.csw("router", "on")
         self.assertIn("activo", self.csw("router", "status")[1])
-        self.csw("router", "restart")
-        self.assertEqual(self.services[-1], ("stop", csw.ROUTER_UNIT))
-        with patch.object(csw, "answers", return_value=False):
-            self.assertIn("csw router restart", self.csw("router")[1])
+        self.assertIn("reiniciado", self.csw("router", "restart")[1])
+        self.assertEqual(self.services[-2:], [("stop", csw.ROUTER_UNIT), ("start", csw.ROUTER_UNIT)])
+        with patch.object(csw, "systemctl"), self.assertRaisesRegex(ValueError, "no puede parar"):  # it goes on running
+            self.csw("router", "restart")
+        self.router_up = False
+        self.assertIn("csw router restart", self.csw("router")[1])
 
 
 class UpgradeTest(Accounts):
@@ -360,7 +369,7 @@ class UpgradeTest(Accounts):
         self.csw("router", "on")
         self.services.clear()
         self.csw("init")
-        self.assertIn(("stop", csw.ROUTER_UNIT), self.services)
+        self.assertEqual(self.services, [("stop", "claude-code-proxy@codex-main.service"), ("stop", csw.ROUTER_UNIT), ("start", csw.ROUTER_UNIT)])
         self.csw("router", "off")
         self.csw("init")
         self.assertEqual(csw.router_key(), "")
@@ -567,6 +576,10 @@ class OtherAccountsTest(Accounts):
         urls = {csw.read_json(csw.resolve(name))["env"]["ANTHROPIC_BASE_URL"] for name in ("codex:one", "codex:two", "codex:main")}
         self.assertEqual(len(urls), 3)
         self.assertNotIn(f"http://127.0.0.1:{csw.ROUTER_PORT}", urls)
+        self.csw("remove", "codex:one")
+        with patch.object(csw.subprocess, "call", return_value=0):
+            self.csw("add", "codex", "three")  # not on the port of one, which may come back
+        self.assertNotIn(csw.read_json(csw.resolve("codex:three"))["env"]["ANTHROPIC_BASE_URL"], urls)
 
     def test_a_stopped_proxy_is_started_and_a_missing_login_explained(self):
         with patch.object(csw, "answers", side_effect=[False, False, True]):
@@ -846,6 +859,16 @@ class WindowsServiceTest(unittest.TestCase):
         self.assertIsNone(self.portable.process_start(pid))
         with self.assertRaisesRegex(ValueError, "desconocido"):
             self.portable.systemctl(["start", "other.service"], self.root, self.root)
+
+    def test_of_several_starts_at_once_only_one_counts(self):
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            self.assertEqual(len(set(pool.map(lambda _: self.service("start"), range(12)))), 1)
+
+    def test_a_stop_that_windows_refuses_is_told(self):
+        pid = self.service("start")
+        with patch.object(self.portable.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)), self.assertRaisesRegex(OSError, str(pid)):
+            self.service("stop")
+        self.assertEqual(self.service("start"), pid)  # it is still the one that counts
 
     def test_enable_starts_it_at_logon_without_a_window(self):
         import winreg

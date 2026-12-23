@@ -22,6 +22,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.server.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
         status, answer = self.server.answers.pop(0) if self.server.answers else (200, b"data: hi\n\n")
         self.send_response(status)
+        if status == 302:
+            self.send_header("Location", answer.decode())
         self.send_header("anthropic-ratelimit-unified-status", "rejected")
         self.end_headers()
         self.wfile.write(answer)
@@ -77,7 +79,7 @@ class RouterTest(unittest.TestCase):
         self.assertFalse(self.other.seen)
 
     def test_other_models_get_their_own_key_and_never_the_claude_login(self):
-        self.send({"model": "gpt-x", "messages": [{"role": "user", "content": "hi"}], "safeguards": 1})
+        self.send({"model": "gpt-x", "messages": [{"role": "user", "content": "hi"}], "safeguards": 1}, **{"X-Api-Key": "claude-login"})
         _path, seen, body = self.other.seen[0]
         self.assertEqual(seen["authorization"], "Bearer other-key")
         self.assertNotIn("claude-login", json.dumps(seen))
@@ -95,6 +97,19 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(self.send(None, path="/api/oauth/profile", login="csw/codex:x")[0], 404)
         self.assertFalse(self.anthropic.seen or self.other.seen)
 
+    def test_a_redirect_does_not_take_the_credentials_elsewhere(self):
+        elsewhere = self.serve(Upstream)
+        for model, target in (("gpt-x", self.other), ("claude-opus-5-5", self.anthropic)):
+            target.answers = [(302, elsewhere.url.encode() + b"/x")]
+            self.send({"model": model, "messages": []})
+        self.assertEqual(len(elsewhere.seen), 2)
+        self.assertNotRegex(json.dumps([headers for _, headers, _ in elsewhere.seen]), "other-key|claude-login")
+
+    def test_half_an_emoji_in_the_history_is_no_error(self):
+        status, *_ = self.send({"model": "gpt-x", "messages": [{"role": "user", "content": "cortado \ud83d, señor"}]})
+        self.assertEqual(status, 200)
+        self.assertIn("cortado ?, señor", self.other.seen[0][2].decode())
+
     def test_the_account_a_session_prefers_is_told_to_nobody_else(self):
         for model, target in (("gpt-x", self.other), ("claude-opus-5-5", self.anthropic)):
             self.send({"model": model, "messages": []}, **{"X-Csw-Account": "codex:x"})
@@ -104,8 +119,9 @@ class RouterTest(unittest.TestCase):
     def test_without_the_secret_path_nothing_is_forwarded(self):
         for prefix in ("", "/wrong", "/s3cretX"):
             self.assertEqual(self.send({"model": "gpt-x", "messages": []}, prefix=prefix)[0], 404)
+            self.assertEqual(self.send(None, prefix=prefix, path="/healthz")[0], 404)  # not this router: csw starts its own
+        self.assertEqual(self.send(None, path="/healthz")[0], 200)
         self.assertFalse(self.other.seen or self.anthropic.seen)
-        self.assertEqual(self.send(None, prefix="", path="/healthz")[0], 200)
 
     def test_foreign_reasoning_is_dropped_only_when_anthropic_rejects_it(self):
         payload = {"model": "claude-opus-5-5", "messages": [{"role": "assistant", "content": [
@@ -148,7 +164,14 @@ class RouterTest(unittest.TestCase):
     def test_a_client_that_hangs_up_is_no_error(self):
         with socket.create_connection(self.router.server_address) as client:
             client.sendall(b"POST /s3cret/v1/messages HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
-        self.assertEqual(self.send(None, prefix="", path="/healthz")[0], 200)
+        self.assertEqual(self.send(None, path="/healthz")[0], 200)
+        with patch.object(http.server.ThreadingHTTPServer, "handle_error") as shown:
+            for error, times in ((ConnectionResetError, 0), (KeyError, 1)):
+                try:
+                    raise error
+                except error:
+                    self.router.handle_error(None, None)
+                self.assertEqual(shown.call_count, times)
 
 
 class TranslationTest(unittest.TestCase):

@@ -135,20 +135,24 @@ def systemctl(args, state_root, config_root, check=False, capture_output=False):
     if action in ("enable", "disable"):
         _set_autostart(unit, state_root, config_root, action == "enable")
         action = {"enable": "start", "disable": "stop"}[action] if "--now" in args else ""
-    if action == "start" and not _alive(pid_file):
-        pid_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with pid_file.with_suffix(".log").open("ab") as output:
-            # A console of its own, hidden: with none, every program the service runs would open a window.
-            # ponytail: started from inside a job object, it dies with the job; whoever needs it next starts it again.
-            process = subprocess.Popen(command, env={**os.environ, **extra}, cwd=Path.home(), stdin=subprocess.DEVNULL,
-                                       stdout=output, stderr=subprocess.STDOUT,
-                                       creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
-        pid_file.write_text(f"{process.pid} {process_start(process.pid)}\n")
-    elif action == "stop":
+    if not action:
+        return
+    pid_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with pid_file.with_suffix(".lock").open("a") as lock:
+        flock(lock)  # several sessions may find it stopped at once
         pid = _alive(pid_file)
-        if pid:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-        pid_file.unlink(missing_ok=True)
+        if action == "stop":
+            if pid and subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True).returncode and _alive(pid_file):
+                raise OSError(f"Windows no deja parar {unit} (proceso {pid})")
+            pid_file.unlink(missing_ok=True)
+        elif not pid:
+            with pid_file.with_suffix(".log").open("ab") as output:
+                # A console of its own, hidden: with none, every program the service runs would open a window.
+                # ponytail: started from inside a job object, it dies with the job; whoever needs it next starts it again.
+                process = subprocess.Popen(command, env={**os.environ, **extra}, cwd=Path.home(), stdin=subprocess.DEVNULL,
+                                           stdout=output, stderr=subprocess.STDOUT,
+                                           creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
+            pid_file.write_text(f"{process.pid} {process_start(process.pid)}\n")
 
 
 if __name__ == "__main__":

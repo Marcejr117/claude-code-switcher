@@ -191,7 +191,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         self.forward()
 
     def do_GET(self):
-        if self.path == "/healthz":
+        if self.key and self.path == f"/{self.key}/healthz":
             return self.answer(200, b'{"ok":true,"service":"csw-router"}')
         self.forward()
 
@@ -206,7 +206,9 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def open(self, base, path, body, headers):
-        request = urllib.request.Request(base + path, data=body, headers=headers, method=self.command)
+        request = urllib.request.Request(base + path, data=body, method=self.command)
+        for name, value in headers.items():
+            request.add_unredirected_header(name, value)  # a redirect does not take the login or the key elsewhere
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             return opener.open(request, timeout=3000)
@@ -264,7 +266,8 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         headers["Authorization"] = "Bearer " + route["token"]
         for name in [k for k in headers if k.lower() == "anthropic-beta"]:
             headers[name] = ",".join(b for b in headers[name].split(",") if not b.strip().startswith(TRANSLATED_BETAS))
-        body = json.dumps(for_others({**payload, "model": route.get("model") or payload.get("model")}), ensure_ascii=False).encode()
+        body = json.dumps(for_others({**payload, "model": route.get("model") or payload.get("model")}), ensure_ascii=False)
+        body = body.encode("utf-8", "replace")  # a history may hold half an emoji
         try:
             response = self.open(route["url"], path, body, headers)
         except urllib.error.URLError:
