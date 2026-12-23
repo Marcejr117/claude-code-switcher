@@ -38,7 +38,6 @@ MENÚ Y AYUDA
   csw | csw menu                  Menú guiado (sin terminal: lista de cuentas)
   csw help | csw -h | csw --help   Ayuda rápida
   csw help --all                   Esta referencia
-  csw hot help                    Guía del cambio en caliente
 
 SELECCIÓN GLOBAL — no abre ni reinicia Claude
   csw <perfil|número|archivo>       Cambiar proveedor, cuenta y catálogo en settings.json
@@ -49,17 +48,6 @@ SELECCIÓN GLOBAL — no abre ni reinicia Claude
   o goals. Una petición ya enviada no se redirige; las nuevas usan la cuenta elegida
   después de la recarga. Un modelo incompatible exige /model antes de continuar.
   Los procesos antiguos con --settings o csw run conservan su conexión original.
-
-SESIONES AISLADAS OPCIONALES — no necesarias para seleccionar settings.json
-  csw hot start [perfil] [-- opciones de Claude]
-  csw hot                         Atajo de csw hot start (sin perfil)
-  csw hot menu [sesión]            Elegir proveedor → cuenta; después /model
-  csw hot use <perfil> [sesión]     Cambiar una cuenta directamente
-  csw hot list                     Ver ID, cuenta, modelo y estado
-  Si hay varias sesiones, el menú pregunta cuál cambiar.
-  Los cambios afectan solo a la sesión elegida. Al continuar, su historial
-  se enviará al nuevo destino. Espera a que terminen turnos, agentes y goals.
-  Una sesión fijada con --settings/csw run no se puede convertir en este modo.
 
 CUENTA ACTUAL Y ARRANQUE AISLADO
   csw list | csw l                 Cuentas y números de selección
@@ -126,29 +114,6 @@ EJEMPLOS (las cuentas adicionales deben existir)
   csw models cursor --refresh
 
 Guía detallada: ~/.claude/PROVIDERS.md
-"""
-
-HOT_HELP = """Modo hot aislado (opcional) — mismo Claude, misma conversación
-
-Para modificar settings.json usa csw → opción 1. No necesitas este modo.
-Hot sirve para mantener sesiones independientes del archivo global.
-
-  csw hot start [perfil] [-- opciones de Claude]
-      Abrir Claude. Sin perfil: elegir proveedor y cuenta.
-  csw hot menu [sesión]
-      En otra terminal: elegir una cuenta para un Claude que sigue abierto.
-  csw hot use <perfil> [sesión]
-      Lo mismo, indicando la cuenta; ejemplo: csw hot use glm2.
-  csw hot list
-      Ver ID, cuenta, modelo y estado. Si hay varias, el menú pregunta cuál.
-
-Después de cambiar de cuenta, espera un par de segundos y usa /model en Claude.
-El historial se enviará al nuevo destino al continuar. No cambia otras sesiones.
-Cambiar modelo con /model admite un goal activo entre turnos, sin subagentes trabajando.
-Cambiar proveedor/cuenta sí requiere terminar el goal; /goal clear lo cancela.
-Este comando controla solo sesiones iniciadas con csw hot start.
-Un Claude normal sigue settings.json; csw run fija la conexión al arrancar.
-Para ver todas las opciones: csw help --all.
 """
 
 
@@ -291,7 +256,6 @@ def home(api):
         print("Este menú no abre Claude. El modelo se elige con /model dentro de Claude.")
         choice = hot.choose_number("¿QUÉ QUIERES HACER?", [
             ("Cambiar proveedor y cuenta en settings.json", "global"),
-            ("Controlar una sesión hot aislada (solo si ya usas ese modo)", "switch"),
             ("Guardar modelo predeterminado de una cuenta (opcional)", "model"),
             ("Mis cuentas: añadir, renovar login, renombrar o retirar", "accounts"),
             ("Ayuda rápida y ejemplos", "help"),
@@ -310,11 +274,6 @@ def home(api):
                 if confirm(f"¿Aplicar {api.profile_label(path)} a settings.json?"):
                     api.switch(api.profile_label(path))
                     return 0
-            if choice == "switch":
-                if not hot.sessions(api):
-                    print("No hay sesiones hot aisladas. Para cambiar settings.json usa la opción 1; no necesitas abrir otra sesión.")
-                    continue
-                return hot.main(api, ["menu"])
             if choice == "model":
                 path = hot.choose_profile(api)
                 if path is not None:

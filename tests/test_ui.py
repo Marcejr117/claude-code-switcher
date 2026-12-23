@@ -18,7 +18,6 @@ class UiTest(unittest.TestCase):
         self.enter(contextlib.redirect_stdout(self.output))
         self.enter(patch.object(csw, "hot_module", return_value=hot))
         self.enter(patch.object(csw, "ui_module", return_value=ui))
-        self.enter(patch.object(hot, "sessions", return_value=[]))
         self.catalog = {"source": "Synthetic catalog", "models": [
             {"model": f"gpt-test-{i:02}", "label": f"Model {i}"} for i in range(1, 33)
         ]}
@@ -34,10 +33,10 @@ class UiTest(unittest.TestCase):
 
     def test_help_variants_never_access_accounts_or_network(self):
         with patch.object(csw, "read_json", side_effect=AssertionError("read")), patch.object(csw, "model_catalog", side_effect=AssertionError("network")):
-            for args in (["help"], ["--help"], ["-h"], ["help", "--all"], ["hot", "help"], ["hot", "--help"]):
+            for args in (["help"], ["--help"], ["-h"], ["help", "--all"]):
                 self.assertEqual(csw.main(args), 0)
         result = self.output.getvalue()
-        for command in ("csw hot start", "csw model", "csw restore <id-copia>", "csw monitor", "csw save", "/model", "goals"):
+        for command in ("csw model", "csw restore <id-copia>", "csw monitor", "csw save", "/model", "goals"):
             self.assertIn(command, result)
 
     def test_help_rejects_unknown_flag(self):
@@ -46,35 +45,20 @@ class UiTest(unittest.TestCase):
 
     def test_home_cancel_does_not_change_profiles(self):
         before = csw.LIVE.read_bytes()
-        with patch("builtins.input", return_value="0"), patch.object(hot, "main") as launch:
+        with patch("builtins.input", return_value="0"):
             self.assertEqual(ui.home(csw), 0)
-        launch.assert_not_called()
         self.assertEqual(before, csw.LIVE.read_bytes())
         self.assertIn("¿QUÉ QUIERES HACER?", self.output.getvalue())
 
-    def test_home_changes_settings_without_ever_launching_claude(self):
-        with patch("builtins.input", side_effect=["1", "1", "1", "s"]), patch.object(hot, "main") as launch, patch.object(csw, "switch") as change:
+    def test_home_changes_settings(self):
+        with patch("builtins.input", side_effect=["1", "1", "1", "s"]), patch.object(csw, "switch") as change:
             self.assertEqual(ui.home(csw), 0)
-        launch.assert_not_called()
         change.assert_called_once_with("codex")
 
     def test_home_global_change_confirmation_defaults_no(self):
-        with patch("builtins.input", side_effect=["1", "1", "1", "", "0"]), patch.object(hot, "main") as launch, patch.object(csw, "switch") as change:
+        with patch("builtins.input", side_effect=["1", "1", "1", "", "0"]), patch.object(csw, "switch") as change:
             self.assertEqual(ui.home(csw), 0)
-        launch.assert_not_called()
         change.assert_not_called()
-
-    def test_home_hot_switch_is_explicit_even_when_session_exists(self):
-        hot.sessions.return_value = [(None, {})]
-        with patch("builtins.input", return_value="2"), patch.object(hot, "main", return_value=0) as change:
-            self.assertEqual(ui.home(csw), 0)
-        self.assertEqual(change.call_args.args[1], ["menu"])
-
-    def test_no_hot_session_explains_how_to_open_one(self):
-        with patch("builtins.input", side_effect=["2", "0"]), patch.object(hot, "main") as change:
-            ui.home(csw)
-        change.assert_not_called()
-        self.assertIn("no necesitas abrir otra sesión", self.output.getvalue())
 
     def test_profile_picker_can_go_back_to_providers(self):
         with patch("builtins.input", side_effect=["1", "b", "2", "1"]):

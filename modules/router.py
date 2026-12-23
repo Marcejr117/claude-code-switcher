@@ -6,6 +6,8 @@ the model, with its own key. So /model changes provider inside a session, an age
 another provider than its parent, and login-gated features (Chrome, connectors, skills) stay on.
 """
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -16,6 +18,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import portable  # noqa: E402
 from deepseek_compat import HOP_HEADERS, normalize_history  # noqa: E402
 
 ANTHROPIC = "https://api.anthropic.com"
@@ -241,8 +244,15 @@ def renew_models(api):
         time.sleep(3600)
 
 
+def load_api():
+    """The installed csw, as a module: it knows the accounts."""
+    loader = importlib.machinery.SourceFileLoader("csw_api", str(portable.CSW_BIN))
+    api = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(api)
+    return api
+
+
 if __name__ == "__main__":
-    import hot
-    api = hot.load_api()
+    api = load_api()
     threading.Thread(target=renew_models, args=(api,), daemon=True).start()
     serve(api.ROUTER_PORT, api.router_key(), api.route_model, api.revive_account)

@@ -1098,8 +1098,6 @@ def remove_account(value):
     path = resolve(value)
     with locked(), account_lock(path, exclusive=True):
         identifier = profile_label(path)
-        if hot_module().profile_in_use(types.SimpleNamespace(**globals()), path.name):
-            raise ValueError("Esta cuenta está seleccionada en una sesión csw hot; cambia esa sesión antes de retirarla")
         if path.name == active():
             raise ValueError("Es el perfil seleccionado. Selecciona otro con csw antes de retirarlo")
         if path.name == claude_login() and account_directory(path)[0] is not None:
@@ -1522,8 +1520,6 @@ def rename_account(value, slug):
         if provider(target) not in kinds:
             # ponytail: a proxy account's login directory, port and service carry its name; remove and add instead.
             raise ValueError("Las cuentas de Codex y Cursor no se renombran: su login y su servicio llevan el nombre")
-        if hot_module().profile_in_use(types.SimpleNamespace(**globals()), path.name):
-            raise ValueError("Esta cuenta está seleccionada en una sesión csw hot; cambia esa sesión antes")
         kind, title = kinds[provider(target)]
         new = profile_path(f"settings.json.{kind}.{slug}.bak")
         directory = account_directory(new)[0]
@@ -2049,8 +2045,6 @@ def main(args):
         if args[1:] not in ([], ["--all"]):
             raise ValueError("Usa csw help para empezar o csw help --all para todos los comandos")
         ui_module().help_text(full="--all" in args)
-    elif args[0] == "hot":
-        return hot_module().main(types.SimpleNamespace(**globals()), args[1:])
     elif args[0] in ("list", "l"):
         show_list("--all" in args)
     elif args[0] == "active":
