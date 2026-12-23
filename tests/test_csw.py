@@ -828,8 +828,9 @@ class StatusLineTest(Accounts):
         self.assertEqual(line("claude-opus-5-5"), "claude · claude-opus-5-5")
 
     def test_accents_survive_the_pipes(self):
+        environment = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}  # nobody's help
         with subprocess.Popen([sys.executable, CSW_PATH, "statusline"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              env={**os.environ, "CSW_CONFIG_DIR": str(csw.ROOT)}) as process:
+                              env={**environment, "CSW_CONFIG_DIR": str(csw.ROOT)}) as process:
             self.assertEqual(process.communicate('{"model": {"id": "señal"}}'.encode())[0].decode().strip(), "claude · señal")
 
 
