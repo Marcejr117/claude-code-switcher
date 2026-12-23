@@ -41,6 +41,8 @@ class Accounts(unittest.TestCase):
             self.services.append(args)
             if args[-1] == csw.ROUTER_UNIT and (args[0] in ("start", "stop") or "--now" in args):
                 self.router_up = args[0] in ("start", "enable")
+                if self.router_up:
+                    csw.update_settings()  # the real one does as soon as it starts, before csw goes on
         self.enterContext(patch.object(csw, "systemctl", side_effect=systemctl))
         self.enterContext(patch.object(csw, "answers", side_effect=lambda url, *_: self.router_up if str(csw.ROUTER_PORT) in url else True))
         self.enterContext(patch.object(csw, "authenticated", return_value=True))

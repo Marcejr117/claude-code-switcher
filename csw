@@ -496,18 +496,19 @@ def router(action="status"):
     if action == "on":
         require_claude_login()
         with locked():  # of several at once, only one makes the key
-            new = not router_key()
+            new, copied = not router_key(), None
             if new:
                 systemctl("stop", ROUTER_UNIT)  # one left from before would not know it
+                copied = keep_settings()  # now: the router writes settings.json as soon as it starts
                 atomic_write(path, secrets.token_urlsafe(24) + "\n")
         if not ensure_router():
             if new:
                 path.unlink()
             raise ValueError(f"El enrutador no arranca; no se ha cambiado nada. Registro: {ROOT / 'services' / 'csw-router.service.log'}")
         systemctl("enable", ROUTER_UNIT)
-        if new:
-            keep_settings()
         update_settings()
+        if copied:
+            print(f"Tu settings.json ya tenía otra conexión o sus propios modelos: ahora manda el enrutador, y queda una copia en {copied}")
         print("Enrutador activo: /model ofrece los modelos de todas tus cuentas."
               + (" Reabre las sesiones que ya tuvieras abiertas." if new else ""))
     elif action == "off":
@@ -593,11 +594,12 @@ def keep_settings():
     """Before the router takes their place, keep a copy of a key or a gateway the user had in settings.json."""
     settings = load_json(LIVE)
     env = settings.get("env") or {}
-    copied = ROOT / "settings.json.antes-de-csw"
     theirs = [env.get(key) for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_MAX_CONTEXT_TOKENS")]
-    if "CSW_PROFILE" not in env and any([*theirs, settings.get("modelPicker")]):
-        atomic_write(copied, LIVE.read_text(encoding="utf-8"))
-        print(f"Tu settings.json ya tenía otra conexión o sus propios modelos: ahora manda el enrutador, y queda una copia en {copied}")
+    if "CSW_PROFILE" in env or not any([*theirs, settings.get("modelPicker")]):
+        return None
+    copied = ROOT / "settings.json.antes-de-csw"
+    atomic_write(copied, LIVE.read_text(encoding="utf-8"))
+    return copied
 
 
 def update_settings(change=None):

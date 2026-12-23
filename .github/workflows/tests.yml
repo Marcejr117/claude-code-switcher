@@ -16,21 +16,27 @@ jobs:
         with: {python-version: "3.11"}  # the oldest one csw supports
       - run: python -W ignore -m unittest test_csw test_router test_sessions test_ui
         working-directory: tests
-      - name: Install it and run the router as a service of systemd
-        if: runner.os == 'Linux'
+      - name: Install it over a settings.json with a key, and run the router
+        shell: bash
         run: |
-          sudo loginctl enable-linger "$USER"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)" PATH="$HOME/.local/bin:$PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ "$RUNNER_OS" = Linux ]; then sudo loginctl enable-linger "$USER"; export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi
+          install() { if [ "$RUNNER_OS" = Linux ]; then ./install.sh; else powershell -ExecutionPolicy Bypass -File ./install.ps1; fi; }
           mkdir -p ~/.claude
           echo '{"claudeAiOauth": {"accessToken": "made-up", "refreshToken": "made-up"}}' > ~/.claude/.credentials.json
-          ./install.sh
+          echo '{"env": {"ANTHROPIC_API_KEY": "mine"}}' > ~/.claude/settings.json
+          install
           csw router on
-          systemctl --user is-active csw-router.service
-          systemctl --user is-enabled csw-router.service
+          grep mine ~/.claude/settings.json.antes-de-csw
           csw router restart
-          systemctl --user kill --signal=KILL csw-router.service
-          echo '{}' | csw hook
+          install
           csw router | grep -w activo
-          ./install.sh
+          if [ "$RUNNER_OS" = Linux ]; then
+            systemctl --user is-active csw-router.service
+            systemctl --user is-enabled csw-router.service
+            systemctl --user kill --signal=KILL csw-router.service
+            echo '{}' | csw hook
+            csw router | grep -w activo
+          fi
           csw router off
-          ! systemctl --user is-active csw-router.service
+          csw router | grep -w apagado
