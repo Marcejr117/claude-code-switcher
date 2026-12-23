@@ -1,0 +1,36 @@
+name: Tests
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions: {contents: read}
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix: {os: [ubuntu-latest, windows-latest]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.11"}  # the oldest one csw supports
+      - run: python -W ignore -m unittest test_csw test_router test_sessions test_ui
+        working-directory: tests
+      - name: Install it and run the router as a service of systemd
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)" PATH="$HOME/.local/bin:$PATH"
+          mkdir -p ~/.claude
+          echo '{"claudeAiOauth": {"accessToken": "made-up", "refreshToken": "made-up"}}' > ~/.claude/.credentials.json
+          ./install.sh
+          csw router on
+          systemctl --user is-active csw-router.service
+          systemctl --user is-enabled csw-router.service
+          csw router restart
+          systemctl --user kill --signal=KILL csw-router.service
+          echo '{}' | csw hook
+          csw router | grep -w activo
+          ./install.sh
+          csw router off
+          ! systemctl --user is-active csw-router.service
