@@ -181,7 +181,7 @@ def error_body(message, kind="invalid_request_error"):
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     key = ""  # first path segment: only sessions configured by csw know it
-    route = staticmethod(lambda model, account=None: None)  # {"url", "token", "account"[, "model"]}, or None for Anthropic
+    route = staticmethod(lambda model, account=None, preferred=None: None)  # {"url", "token", "account"[, "model"]}, or None for Anthropic
     revive = staticmethod(lambda account: False)  # start a stopped local proxy; True if it is up now
 
     def log_message(self, _format, *_args):
@@ -226,10 +226,10 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             payload = None
             if body and urllib.parse.urlsplit(path).path.startswith("/v1/messages"):
                 payload = json.loads(body)
-            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS}
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in (*HOP_HEADERS, "x-csw-account")}
             token = self.headers.get("Authorization") or ""
             account = token.removeprefix(ACCOUNT) if token.startswith(ACCOUNT) else None
-            route = self.route(payload.get("model"), account) if payload else None
+            route = self.route(payload.get("model"), account, self.headers.get("X-Csw-Account")) if payload else None
             if route:
                 self.to_other(route, path, payload, headers)
             elif account and payload:

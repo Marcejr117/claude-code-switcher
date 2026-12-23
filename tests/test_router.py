@@ -45,7 +45,8 @@ class RouterTest(unittest.TestCase):
         self.printed = self.enterContext(patch("builtins.print"))
         self.revived = []
 
-        def route(model, account):
+        def route(model, account, preferred):
+            self.preferred = preferred
             if account not in (None, "codex:x") or not account and model != "gpt-x":
                 return None
             target = {"url": self.other.url, "token": "other-key", "account": "codex:x"}
@@ -54,10 +55,10 @@ class RouterTest(unittest.TestCase):
             "key": "s3cret", "route": staticmethod(route), "revive": staticmethod(lambda account: self.revived.append(account))}),
             router.RouterServer)
 
-    def send(self, payload, prefix="/s3cret", path="/v1/messages?beta=true", login="claude-login"):
+    def send(self, payload, prefix="/s3cret", path="/v1/messages?beta=true", login="claude-login", **extra):
         body = json.dumps(payload, indent=1).encode() if payload is not None else None  # unusual spacing: proves the bytes are untouched
         request = urllib.request.Request(self.router.url + prefix + path, data=body, headers={
-            "Authorization": "Bearer " + login, "anthropic-beta": "oauth-2025-04-20,effort-2025-11-24,inline-tools-2026-09-15"})
+            "Authorization": "Bearer " + login, "anthropic-beta": "oauth-2025-04-20,effort-2025-11-24,inline-tools-2026-09-15", **extra})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status, dict(response.headers), response.read(), body
@@ -93,6 +94,12 @@ class RouterTest(unittest.TestCase):
         self.assertEqual((status, json.loads(answer)["error"]["message"]), (400, "csw: no existe la cuenta codex:gone"))
         self.assertEqual(self.send(None, path="/api/oauth/profile", login="csw/codex:x")[0], 404)
         self.assertFalse(self.anthropic.seen or self.other.seen)
+
+    def test_the_account_a_session_prefers_is_told_to_nobody_else(self):
+        for model, target in (("gpt-x", self.other), ("claude-opus-5-5", self.anthropic)):
+            self.send({"model": model, "messages": []}, **{"X-Csw-Account": "codex:x"})
+            self.assertEqual(self.preferred, "codex:x")
+            self.assertNotIn("x-csw-account", target.seen[0][1])
 
     def test_without_the_secret_path_nothing_is_forwarded(self):
         for prefix in ("", "/wrong", "/s3cretX"):

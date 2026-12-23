@@ -162,8 +162,10 @@ def profile_label(path):
     return f"{provider(path).lower()}:{slug}" if slug else {"DS": "deepseek"}.get(kind, kind.lower())
 
 
-def other_accounts():
-    return [path for path in profiles() if provider(path) != "Claude"]
+def other_accounts(backend=None):
+    """The accounts with a key of their own. Of one provider, the last chosen with csw <account> goes first: it serves its models."""
+    return sorted((path for path in profiles() if provider(path) != "Claude" and backend in (None, provider(path))),
+                  key=lambda path: (provider(path), -load_json(path).get("used", 0)))
 
 
 def resolve(value):
@@ -234,7 +236,6 @@ def find_model(model, account=None):
     if not raw or raw.startswith("claude-"):
         return None
     aliases = {raw, raw.removesuffix("-fast"), re.sub(r"^cursor-(plan|ask):", "cursor:", raw)}
-    # ponytail: with two accounts of one provider the first one listed serves its models.
     for path in [account] if account else other_accounts():
         for row in offered(path):
             if row["model"] in aliases:
@@ -399,15 +400,17 @@ def native_url():
     return f"http://127.0.0.1:{ROUTER_PORT}/{key}" if key else ""
 
 
-def route_model(model, account=None):
+def route_model(model, account=None, preferred=None):
     """For the router: the account that answers for a model, or None for Anthropic.
 
-    A session without the Claude login names its account, which then answers for every model.
+    A session without the Claude login names its account, which then answers for every model. One that
+    csw run opened on one of several accounts of a provider prefers it for the models it has.
     """
+    named = next((path for path in other_accounts() if profile_label(path) == (account or preferred)), None)
     if account:
-        path = next((path for path in other_accounts() if profile_label(path) == account), None)
+        path = named
     else:
-        path = (find_model(model) or [None])[0]
+        path = (named and find_model(model, named) or find_model(model) or [None])[0]
     if path is None:
         return None
     env = read_json(path).get("env", {})
@@ -762,6 +765,8 @@ def switch(value):
         keep_claude_model(settings)
         if claude:
             select_claude_login(path)
+        else:
+            write_json(path, {**read_json(path), "used": time.time()})
         settings["model"] = starting_model(path)
     update_settings(change)
     print(f"Las sesiones nuevas arrancan con {starting_model(path)} ({profile_label(path)}). En una abierta, elígelo con /model.")
@@ -781,8 +786,10 @@ def show_list():
         mark, model = (">", current) if path == selected else (" ", starting_model(path))
         print(f"{mark} {number:>2}  {profile_label(path):<{width}}  {model}")
     print("> es la cuenta con la que arrancan las sesiones nuevas; dentro, /model cambia al modelo de cualquiera.")
-    if login and selected != login:
-        print(f"Los modelos de Claude van con {profile_label(login)}.")
+    for name in dict.fromkeys(map(provider, paths)):
+        serving = [login] if name == "Claude" else other_accounts(name)
+        if serving[0] not in (selected, None) and (name == "Claude" or len(serving) > 1):
+            print(f"Los modelos de {name} van con {profile_label(serving[0])}.")
 
 
 def doctor():
@@ -1052,6 +1059,8 @@ def run_claude(args, stdout=None):
             if foreign and "--bare" in rest:
                 # --bare never reads the Claude login. This is no secret: it tells the router which account pays.
                 rest = with_variables(rest, {"ANTHROPIC_AUTH_TOKEN": f"csw/{profile_label(path)}"})
+            elif foreign and len(other_accounts(provider(path))) > 1:
+                rest = with_variables(rest, {"ANTHROPIC_CUSTOM_HEADERS": f"X-Csw-Account: {profile_label(path)}"})
         return run_child([CLAUDE_BIN, *rest], environment, stdout)
 
 

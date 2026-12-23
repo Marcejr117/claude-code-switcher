@@ -87,7 +87,8 @@ has (`codex`, `personal`).
 | Removed accounts, until you delete them | `~/.claude/removed-accounts/` |
 | Two skills | `~/.claude/skills/delegar`, `~/.claude/skills/orquestar` |
 
-In your `settings.json` csw writes only the router's address (`ANTHROPIC_BASE_URL`, plus two empty keys and
+In your `settings.json` csw writes the model new sessions start with, when you choose an account, and besides
+that only the router's address (`ANTHROPIC_BASE_URL`, plus two empty keys and
 the context size), the extra rows of `/model` (`modelPicker`) and a hook that starts the router if it is
 down (`csw hook`). Everything else in that file is yours and stays as it is.
 
@@ -110,7 +111,8 @@ It turns on with the first account that needs it and starts with the computer. N
 - A Claude account must be signed in, also when another provider answers.
 - Claude Code turns Remote Control off while a router is set. `csw router off` leaves Claude Code as if csw
   were not there, with Claude's models only; `csw router on` comes back.
-- With two accounts of one provider, `/model` uses the first one listed.
+- With two accounts of one provider, the last one you chose with `csw <account>` answers for its models.
+  A session opened with `csw run <account>` stays on the one it names.
 - Of a provider with hundreds of models (OrcaRouter), `/model` lists only the one you chose with
   `csw model`; write `/model <id>` for any other.
 

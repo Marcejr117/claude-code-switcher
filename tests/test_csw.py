@@ -254,6 +254,27 @@ class RouterTest(Accounts):
         for account in ("claude:main", "codex:other"):
             self.assertIsNone(csw.route_model("gpt-6", account))
 
+    def test_of_two_accounts_of_a_provider_the_last_chosen_serves_it(self):
+        other = csw.read_json(csw.resolve("deepseek"))
+        self.account("DEEPSEEK.zeta", {**other, "env": {**other["env"], "ANTHROPIC_AUTH_TOKEN": "zeta-key"}},
+                     [("deepseek-v4-pro", 1_000_000), ("deepseek-new", None)])
+        self.assertEqual(csw.route_model("deepseek-v4-pro")["account"], "deepseek:main")
+        self.assertEqual(csw.route_model("deepseek-new")["account"], "deepseek:zeta")  # only that one has it
+        self.csw("zeta")
+        self.assertEqual(csw.route_model("deepseek-v4-pro")["token"], "zeta-key")
+        self.csw("codex")
+        self.assertIn("Los modelos de DeepSeek van con deepseek:zeta", self.csw("list")[1])
+        self.assertEqual([row["model"] for row in csw.picker_options()].count("deepseek-v4-pro[1m]"), 1)
+        # csw run keeps its session on the account it names, and leaves the others where they were.
+        args, _ = self.opened("run", "deepseek:main", "--chrome")
+        self.assertEqual(json.loads(args[1]), {"env": {"ANTHROPIC_CUSTOM_HEADERS": "X-Csw-Account: deepseek:main"}})
+        self.assertEqual(args[2:], ["--model", "deepseek-v4-pro[1m]", "--chrome"])
+        self.assertEqual(csw.route_model("deepseek-v4-pro", None, "deepseek:main")["account"], "deepseek:main")
+        self.assertEqual(csw.route_model("gpt-6", None, "deepseek:main")["account"], "codex:main")  # /model still reaches all
+        self.assertIsNone(csw.route_model("claude-opus-5-5", None, "deepseek:main"))
+        self.csw("deepseek:main")
+        self.assertEqual(csw.route_model("deepseek-v4-pro")["account"], "deepseek:main")
+
     def test_a_list_of_hundreds_adds_only_its_default_model(self):
         self.account("ORCAROUTER.main", {"env": {}, "model": "m7"}, [(f"m{number}", None) for number in range(200)])
         self.assertEqual([row["model"] for row in csw.picker_options() if "Orca" in row["label"]], ["m7"])
