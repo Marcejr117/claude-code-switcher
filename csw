@@ -449,7 +449,7 @@ def route_model(model, account=None, preferred=None):
     if path is None:
         return None
     env = read_json(path).get("env", {})
-    route = {"url": env["ANTHROPIC_BASE_URL"], "token": str(env.get("ANTHROPIC_AUTH_TOKEN") or ""), "account": profile_label(path)}
+    route = {"url": PROVIDERS[provider(path)][0] or env["ANTHROPIC_BASE_URL"], "token": str(env.get("ANTHROPIC_AUTH_TOKEN") or ""), "account": profile_label(path)}
     if account and bare_model(model).startswith("claude-"):
         route["model"] = bare_model(starting_model(path))  # a small request of Claude Code itself
     return route
@@ -494,9 +494,11 @@ def router(action="status"):
     path = ROOT / "router.key"
     if action == "on":
         require_claude_login()
-        new = not router_key()
-        if new:
-            atomic_write(path, secrets.token_urlsafe(24) + "\n")
+        with locked():  # of several at once, only one makes the key
+            new = not router_key()
+            if new:
+                systemctl("stop", ROUTER_UNIT)  # one left from before would not know it
+                atomic_write(path, secrets.token_urlsafe(24) + "\n")
         if not ensure_router():
             if new:
                 path.unlink()

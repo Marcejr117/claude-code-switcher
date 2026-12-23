@@ -227,7 +227,7 @@ class RouterTest(Accounts):
         self.assertEqual(self.live["hooks"]["Stop"], [MINE])
         for event in ("SessionStart", "UserPromptSubmit", "StopFailure"):
             self.assertTrue(self.live["hooks"][event][0]["hooks"][0]["command"].endswith("csw hook"))
-        self.assertIn(("enable", csw.ROUTER_UNIT), self.services)
+        self.assertEqual(self.services, [(action, csw.ROUTER_UNIT) for action in ("stop", "start", "enable")])
         written = csw.LIVE.read_bytes()
         self.csw("router", "on")
         self.assertEqual(csw.LIVE.read_bytes(), written)
@@ -242,7 +242,7 @@ class RouterTest(Accounts):
         before = csw.LIVE.read_bytes()
         with patch.object(csw, "ensure_router", return_value=False), self.assertRaisesRegex(ValueError, "no se ha cambiado nada"):
             self.csw("router", "on")
-        self.assertEqual(self.services, [])  # nor does it start with the computer
+        self.assertNotIn(("enable", csw.ROUTER_UNIT), self.services)  # nor does it start with the computer
         for path in (csw.ROOT / "settings.json.CLAUDE.main.bak", csw.ROOT / ".credentials.json"):
             path.unlink()
         with self.assertRaisesRegex(ValueError, "/login"):
@@ -269,6 +269,10 @@ class RouterTest(Accounts):
         self.assertEqual(csw.route_model("gpt-6-fast")["account"], "codex:main")
         for model in ("claude-opus-5-5", "unknown", "", None):
             self.assertIsNone(csw.route_model(model))
+        path = csw.resolve("deepseek")
+        csw.write_json(path, {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18768/deepseek"}})  # the adapter of an older version
+        self.assertEqual(csw.route_model("deepseek-flash")["url"], "https://api.deepseek.com/anthropic")
+        csw.write_json(path, {"env": {"ANTHROPIC_AUTH_TOKEN": "deepseek-key"}, "model": "deepseek-v4-pro"})
         # A session that names its account never leaves it, not even for Claude Code's own small requests.
         self.assertEqual(csw.route_model("claude-haiku-4-5", "deepseek:main")["model"], "deepseek-v4-pro")
         self.assertNotIn("model", csw.route_model("deepseek-flash", "deepseek:main"))
