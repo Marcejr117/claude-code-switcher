@@ -92,10 +92,18 @@ def load_json(path):
 
 
 def read_json(path):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        data = None
     if not isinstance(data, dict) or not isinstance(data.get("env", {}), dict):
-        raise ValueError(f"Configuración inválida: {path.name}")
+        raise ValueError(f"No se entiende {path}: está dañado o a medio escribir")
     return data
+
+
+def existing_json(path):
+    """A file about to be rewritten: empty only if there is none, never because it could not be read."""
+    return read_json(path) if path.is_file() else {}
 
 
 def atomic_write(path, text):
@@ -125,6 +133,20 @@ def write_json(path, data):
     atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
+def move_all(moves):
+    """Move several files and folders, or none. Those that do not exist are left out."""
+    done = []
+    try:
+        for source, destination in moves:
+            if source and source.exists():
+                source.replace(destination)
+                done.append((source, destination))
+    except OSError:
+        for source, destination in reversed(done):
+            destination.replace(source)
+        raise
+
+
 def locked():
     stream = (ROOT / ".csw.lock").open("a")
     portable_module().flock(stream)
@@ -136,11 +158,15 @@ def account_lock(path, exclusive=False):
     """Shared while a session uses an account; exclusive to move or retire it."""
     directory = ROOT / "account-locks"
     directory.mkdir(mode=0o700, exist_ok=True)
+    busy = ValueError(f"Hay una sesión abierta con {profile_label(path)}, quizá en segundo plano; ciérrala antes (csw sessions)")
     with (directory / (path.name + ".lock")).open("a") as stream:
         try:
             portable_module().flock(stream, exclusive=exclusive, blocking=not exclusive)
         except BlockingIOError:
-            raise ValueError(f"Hay una sesión abierta con csw run {profile_label(path)}; ciérrala antes") from None
+            raise busy from None
+        # In the background it no longer has its csw run, but it still renews the login of its own directory.
+        if exclusive and any(record["store"] == account_directory(path)[0] for record in sessions_module().live(api()).values()):
+            raise busy
         yield
 
 
@@ -210,6 +236,11 @@ def bare_model(model):
     return re.sub(r"\[1m\]$", "", str(model or ""))
 
 
+def is_claude(model):
+    """Whether a model is one of Claude's: claude-… or an alias such as opus. The names of the others have more to them."""
+    return re.fullmatch(r"claude-.+|[a-z]*", bare_model(model)) is not None
+
+
 def model_id(row):
     """As Claude Code needs it: [1m] is how it learns of a window of a million tokens."""
     return row["model"] + ("[1m]" if (row.get("window") or 0) >= 1_000_000 else "")
@@ -258,7 +289,7 @@ def starting_model(path):
     """The model an account's sessions start with: the saved one while the account still offers it."""
     saved = effective_model(read_json(path))
     if provider(path) == "Claude":
-        return saved
+        return saved if is_claude(saved) else "default"
     found = find_model(saved, path)
     return model_id(found[1] if found else offered(path)[0])
 
@@ -372,6 +403,8 @@ def select_model(value, model=None):
         model = ui_module().pick_model(api(), path, models(path))
         if model is None:
             return
+    if claude and not is_claude(model):
+        raise ValueError(f"{model} no es un modelo de Claude")
     model = model if claude else normalize_model(model, path)
 
     def change(settings):
@@ -450,7 +483,8 @@ def ensure_router():
 
 def require_router():
     if not router_key():
-        router("on")
+        with contextlib.redirect_stdout(sys.stderr):  # the output of csw run is Claude's alone
+            router("on")
     elif not ensure_router():
         raise ValueError("El enrutador no responde: csw router restart")
 
@@ -459,8 +493,7 @@ def router(action="status"):
     """The service that lets /model offer every account's models. It turns on with the first account that needs it."""
     path = ROOT / "router.key"
     if action == "on":
-        if claude_login() is None:
-            raise ValueError("Hace falta una cuenta de Claude con sesión iniciada: csw init, o csw add claude <nombre>")
+        require_claude_login()
         new = not router_key()
         if new:
             atomic_write(path, secrets.token_urlsafe(24) + "\n")
@@ -469,6 +502,8 @@ def router(action="status"):
             if new:
                 path.unlink()
             raise ValueError(f"El enrutador no arranca; no se ha cambiado nada. Registro: {ROOT / 'services' / 'csw-router.service.log'}")
+        if new:
+            keep_settings()
         update_settings()
         print("Enrutador activo: /model ofrece los modelos de todas tus cuentas."
               + (" Reabre las sesiones que ya tuvieras abiertas." if new else ""))
@@ -548,32 +583,46 @@ def install_hook(settings, wanted):
         settings["hooks"] = hooks
 
 
+def keep_settings():
+    """Before the router takes their place, keep a copy of a key or a gateway the user had in settings.json."""
+    settings = load_json(LIVE)
+    env = settings.get("env") or {}
+    copied = ROOT / "settings.json.antes-de-csw"
+    theirs = [env.get(key) for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_MAX_CONTEXT_TOKENS")]
+    if "CSW_PROFILE" not in env and any([*theirs, settings.get("modelPicker")]):
+        atomic_write(copied, LIVE.read_text(encoding="utf-8"))
+        print(f"Tu settings.json ya tenía otra conexión o sus propios modelos: ahora manda el enrutador, y queda una copia en {copied}")
+
+
 def update_settings(change=None):
     """Bring settings.json up to date: the router's address, its models in /model and its hook. The rest is the user's."""
     with locked():
-        live = read_json(LIVE) if LIVE.is_file() else {}
+        live = existing_json(LIVE)
         settings = copy.deepcopy(live)
         env = settings.setdefault("env", {})
         if "CSW_PROFILE" in env:  # older versions pointed the whole file at one provider
             for key in [key for key in env if provider_key(key)]:
                 del env[key]
+            settings.pop("modelPicker", None)
             if not settings.get("apiKeyHelper"):
                 settings.pop("apiKeyHelper", None)
         if change:
             change(settings)
-        url, options = native_url(), []
-        env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
+        url = native_url()
+        was_on = str(env.get("ANTHROPIC_BASE_URL", "")).startswith(f"http://127.0.0.1:{ROUTER_PORT}/")
+        if url or was_on:  # without the router these two are the user's
+            env.pop("CLAUDE_CODE_MAX_CONTEXT_TOKENS", None)
+            settings.pop("modelPicker", None)
         if url:
-            options = picker_options()
             # Empty, so that a key exported in some shell does not replace the Claude login.
             env.update({**router_variables(), "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""})
-        elif str(env.get("ANTHROPIC_BASE_URL", "")).startswith(f"http://127.0.0.1:{ROUTER_PORT}/"):
+            options = picker_options()
+            if options:
+                settings["modelPicker"] = {"replaceBuiltInOptions": False, "options": options}
+        elif was_on:
             env["ANTHROPIC_BASE_URL"] = ""  # open sessions would keep a variable that just disappears
-            if find_model(settings.get("model")):
+            if not is_claude(settings.get("model")):
                 settings["model"] = "default"
-        settings.pop("modelPicker", None)
-        if options:
-            settings["modelPicker"] = {"replaceBuiltInOptions": False, "options": options}
         install_hook(settings, bool(url))
         if not env:
             del settings["env"]
@@ -591,9 +640,7 @@ def global_config():
 def update_global_config(change):
     """Edit Claude's own .claude.json; an unreadable file is left alone, never rebuilt."""
     path = global_config()
-    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    if not isinstance(data, dict):
-        raise ValueError(f"Configuración inválida: {path.name}")
+    data = existing_json(path)
     before = copy.deepcopy(data)
     change(data)
     if data != before:
@@ -601,10 +648,30 @@ def update_global_config(change):
 
 
 def claude_login():
-    """The account whose login sits in ROOT, the store Claude Code itself uses and renews. None before the first one."""
+    """The account whose login sits in ROOT, the store Claude Code itself uses and renews. None if there is no login.
+
+    A login made without csw gets its account here, so that no other one can take its place and lose it.
+    """
     marker = ROOT / ".claude-login"
     names = [marker.read_text(encoding="utf-8").strip()] if marker.is_file() else []
-    return next((ROOT / name for name in [*names, "settings.json.CLAUDE.bak"] if name and (ROOT / name).is_file()), None)
+    found = next((ROOT / name for name in [*names, "settings.json.CLAUDE.bak"] if name and (ROOT / name).is_file()), None)
+    if found or not existing_json(ROOT / ".credentials.json").get("claudeAiOauth"):
+        return found
+    email = str((load_json(global_config()).get("oauthAccount") or {}).get("emailAddress") or "")
+    slug = re.sub(r"[^a-z0-9_-]+", "-", email.split("@")[0].lower()).strip("-_")[:30] or "main"
+    free = (ROOT / f"settings.json.CLAUDE.{slug}{number}.bak" for number in ("", *range(2, 100)))
+    path = next(path for path in free if not path.exists() and not account_directory(path)[0].exists())
+    write_json(path, {"env": {}, "model": load_json(LIVE).get("model") or "default"})
+    atomic_write(marker, path.name + "\n")
+    print(f"Registrada la cuenta de Claude Code: {profile_label(path)}", file=sys.stderr)
+    return path
+
+
+def require_claude_login():
+    login = claude_login()
+    if login is None:
+        raise ValueError("Falta iniciar sesión en Claude Code: abre claude, escribe /login y repite la orden")
+    return login
 
 
 def claude_store(path):
@@ -623,23 +690,22 @@ def select_claude_login(path):
     if path == outgoing:
         return
     source = account_directory(path)[0]
-    incoming = load_json(source / ".credentials.json").get("claudeAiOauth")
-    if not isinstance(incoming, dict) or not incoming.get("refreshToken"):
-        raise ValueError(f"Falta iniciar sesión en esa cuenta: csw login {profile_label(path)}")
-    # A csw run session of this account renews the stored copy; taking it now would fork the login.
+    # A session of this account renews the stored copy; taking it now would fork the login.
     with account_lock(path, exclusive=True):
-        live = load_json(ROOT / ".credentials.json")
-        account = load_json(source / ".claude.json").get("oauthAccount")
+        incoming = load_json(source / ".credentials.json").get("claudeAiOauth")
+        if not isinstance(incoming, dict) or not incoming.get("refreshToken"):
+            raise ValueError(f"Falta iniciar sesión en esa cuenta: csw login {profile_label(path)}")
+        live = existing_json(ROOT / ".credentials.json")
+        current, account = live.get("claudeAiOauth"), load_json(source / ".claude.json").get("oauthAccount")
 
         def swap(config):
-            if outgoing and live.get("claudeAiOauth"):
+            # The same login in both places: an earlier switch was cut short, with the outgoing one already kept.
+            if current and current.get("refreshToken") != incoming["refreshToken"]:
                 stash = account_directory(outgoing)[0]
                 stash.mkdir(mode=0o700, parents=True, exist_ok=True)
-                write_json(stash / ".credentials.json",
-                           {**load_json(stash / ".credentials.json"), "claudeAiOauth": live["claudeAiOauth"]})
+                write_json(stash / ".credentials.json", {**existing_json(stash / ".credentials.json"), "claudeAiOauth": current})
                 if config.get("oauthAccount"):
-                    write_json(stash / ".claude.json",
-                               {**load_json(stash / ".claude.json"), "oauthAccount": config["oauthAccount"]})
+                    write_json(stash / ".claude.json", {**existing_json(stash / ".claude.json"), "oauthAccount": config["oauthAccount"]})
             # Without metadata Claude fetches the profile again on its next start.
             config.pop("oauthAccount", None)
             if account:
@@ -667,11 +733,10 @@ def link(source, destination):
 
 def prepare_claude_directory(directory):
     """An isolated Claude account: its own login and history, everything else shared."""
-    if not directory.is_dir():
-        directory.mkdir(mode=0o700, parents=True)
-        servers = load_json(global_config()).get("mcpServers")
-        if servers:
-            write_json(directory / ".claude.json", {"mcpServers": servers})
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    own, servers = existing_json(directory / ".claude.json"), load_json(global_config()).get("mcpServers")
+    if servers and "mcpServers" not in own:
+        write_json(directory / ".claude.json", {**own, "mcpServers": servers})
     for name in SHARED_RESOURCES:
         source, destination = ROOT / name, directory / name
         if source.exists() and not destination.exists() and not destination.is_symlink():
@@ -684,7 +749,7 @@ def claude_environment(login):
     directory = claude_store(login)
     if directory != ROOT:
         prepare_claude_directory(directory)
-        write_json(directory / "settings.json", {**load_json(LIVE), "model": effective_model(read_json(login))})
+        write_json(directory / "settings.json", {**existing_json(LIVE), "model": starting_model(login)})
     # Naming the default directory would make Claude look for .claude.json inside it.
     if directory != Path.home() / ".claude":
         environment["CLAUDE_CONFIG_DIR"] = str(directory)
@@ -749,7 +814,7 @@ def check_proxy(path):
 def keep_claude_model(settings):
     """Remember the Claude model new sessions started with, to go back to it."""
     login, model = claude_login(), settings.get("model")
-    if login and model and not find_model(model):
+    if login and model and is_claude(model):
         write_json(login, {"env": {}, "model": model})
 
 
@@ -775,9 +840,9 @@ def switch(value):
 
 
 def show_list():
-    paths, login = profiles(), claude_login()
+    login, paths = claude_login(), profiles()
     if not paths:
-        print("Sin cuentas todavía. Registra la de Claude Code con csw init, o añade una: csw add <proveedor> <nombre>")
+        print("Sin cuentas todavía. Inicia sesión en Claude Code (claude y luego /login), o añade una: csw add <proveedor> <nombre>")
         return
     current = load_json(LIVE).get("model") or "default"
     selected = (find_model(current) or [login])[0]
@@ -825,15 +890,8 @@ def doctor():
 def init():
     """After installing or updating: register Claude Code's own login and bring settings.json up to date."""
     if claude_login() is None:
-        if not load_json(ROOT / ".credentials.json").get("claudeAiOauth"):
-            print("Inicia sesión en Claude Code (claude y luego /login) y ejecuta csw init para registrar esa cuenta.")
-            return 0
-        email = str((load_json(global_config()).get("oauthAccount") or {}).get("emailAddress") or "")
-        slug = re.sub(r"[^a-z0-9_-]+", "-", email.split("@")[0].lower()).strip("-_")[:32] or "main"
-        path = ROOT / f"settings.json.CLAUDE.{slug}.bak"
-        write_json(path, {"env": {}, "model": load_json(LIVE).get("model") or "default"})
-        atomic_write(ROOT / ".claude-login", path.name + "\n")
-        print(f"Registrada la cuenta de Claude Code: {profile_label(path)}")
+        print("Falta iniciar sesión en Claude Code: abre claude y escribe /login. csw registrará esa cuenta por sí solo.")
+        return 0
     if router_key():
         router("restart")  # it runs the version just installed
     elif "CSW_PROFILE" in (load_json(LIVE).get("env") or {}) and other_accounts():
@@ -858,6 +916,7 @@ def add_account(backend, slug, browser=False):
     name = {name.lower(): name for name in PROVIDERS}.get(backend)
     if not name or not SLUG.fullmatch(slug):
         raise ValueError(f"Usa csw add {'|'.join(PROVIDERS).lower()} <nombre>; el nombre, en minúsculas, números, guion o guion bajo")
+    claude_login()  # one made without csw takes its name first
     path = ROOT / f"settings.json.{name.upper()}.{slug}.bak"
     directory = account_directory(path)[0]
     if path.exists() or (directory and directory.exists()):
@@ -930,13 +989,9 @@ def rename_account(value, slug):
         raise ValueError(f"Ya existe {profile_label(new)}")
     with account_lock(path, exclusive=True):
         in_use = path == claude_login()
-        path.rename(new)
-        if directory and directory.exists():
-            directory.rename(target)
+        move_all([(directory, target), (model_cache(path), model_cache(new)), (path, new)])
         if in_use:
             atomic_write(ROOT / ".claude-login", new.name + "\n")
-        if model_cache(path).is_file():
-            model_cache(path).rename(model_cache(new))
     print(f"Renombrada: {profile_label(new)}")
 
 
@@ -954,19 +1009,12 @@ def remove_account(value):
         root = ROOT / "removed-accounts"
         root.mkdir(mode=0o700, exist_ok=True)
         archive = Path(tempfile.mkdtemp(prefix=label.replace(":", "-") + "-", dir=root))
-        parts = [(path, "profile.json"), (directory, "account"), (model_cache(path), "catalog.json")]
-        parts = [(source, archive / name) for source, name in parts if source and source.exists()]
         write_json(archive / "metadata.json", {"profile": path.name, "label": label})
-        moved = []
         try:
             if unit:
                 systemctl("disable", "--now", unit, check=True, capture_output=True)
-            for source, destination in parts:
-                source.rename(destination)
-                moved.append((source, destination))
+            move_all([(directory, archive / "account"), (model_cache(path), archive / "catalog.json"), (path, archive / "profile.json")])
         except Exception:
-            for source, destination in reversed(moved):
-                destination.rename(source)
             if unit:
                 systemctl("enable", "--now", unit, capture_output=True)
             raise
@@ -986,17 +1034,15 @@ def restore_account(identifier):
     if path.parent != ROOT or not match or match[1] not in KINDS:
         raise ValueError("La copia no es de una cuenta de csw")
     directory, unit = account_directory(path)
-    if path.exists() or ((archive / "account").exists() and directory.exists()):
+    own = (archive / "account").exists()
+    if path.exists() or own and directory.exists():
         raise ValueError(f"Ya existe {profile_label(path)}; no se sobrescribe")
-    if (archive / "account").exists():
-        directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (archive / "account").rename(directory)
-        if unit:
-            systemctl("enable", "--now", unit, capture_output=True)
-    if (archive / "catalog.json").exists():
-        model_cache(path).parent.mkdir(mode=0o700, exist_ok=True)
-        (archive / "catalog.json").replace(model_cache(path))
-    (archive / "profile.json").rename(path)
+    for target in (directory, model_cache(path)):
+        if target:
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    move_all([(archive / "account", directory), (archive / "catalog.json", model_cache(path)), (archive / "profile.json", path)])
+    if unit and own:
+        systemctl("enable", "--now", unit, capture_output=True)
     update_settings()
     print(f"Recuperada: {profile_label(path)}")
 
@@ -1034,14 +1080,12 @@ def with_variables(args, variables):
 def run_claude(args, stdout=None):
     """csw run [account] [-- options]: open Claude Code on an account, leaving the other sessions alone."""
     named = bool(args) and not args[0].startswith("-")
-    path = resolve(args[0]) if named else claude_login()
+    path = resolve(args[0]) if named else require_claude_login()
     rest = list(args[1:] if named else args)
     if rest[:1] == ["--"]:
         del rest[0]
-    foreign = path is not None and provider(path) != "Claude"
-    login = claude_login() if foreign else path
-    if login is None:
-        raise ValueError("Hace falta una cuenta de Claude con sesión iniciada: csw init, o csw add claude <nombre>")
+    foreign = provider(path) != "Claude"
+    login = require_claude_login() if foreign else path
     with account_lock(path):
         environment = claude_environment(login)
         if not (rest and rest[0] in LOCAL_COMMANDS):
@@ -1053,7 +1097,7 @@ def run_claude(args, stdout=None):
                 check_proxy(path)
             if {"--resume", "-r", "--continue", "-c"} & set(rest):
                 start = sessions_module().model_for(api(), rest, path if named else None)
-            elif foreign or named and find_model(load_json(LIVE).get("model")):
+            elif foreign or named and not is_claude(load_json(LIVE).get("model")):
                 start = starting_model(path)  # the default model belongs to another account
             rest = with_model(rest, path if foreign else None, start)
             if foreign and "--bare" in rest:

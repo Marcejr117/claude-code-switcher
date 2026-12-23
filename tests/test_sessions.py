@@ -33,8 +33,8 @@ class SessionsTest(test_csw.Accounts):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         return path
 
-    def running(self, identifier, kind, **extra):
-        directory = csw.ROOT / "sessions"
+    def running(self, identifier, kind, store=None, **extra):
+        directory = (store or csw.ROOT) / "sessions"
         directory.mkdir(exist_ok=True)
         csw.write_json(directory / "1.json", {"pid": os.getpid(), "procStart": sessions.portable.process_start(os.getpid()),
                                               "sessionId": identifier, "kind": kind, "jobId": identifier[:8], **extra})
@@ -105,6 +105,17 @@ class SessionsTest(test_csw.Accounts):
         store = csw.ROOT / "accounts/claude/work"
         self.assertEqual((args, environment["CLAUDE_CONFIG_DIR"]), (["--resume", ONE], str(store)))
         self.assertEqual(len(list((store / "projects").glob(f"*/{ONE}.jsonl"))), 1)
+
+    def test_an_account_with_a_session_in_the_background_is_not_moved(self):
+        store = csw.ROOT / "accounts/claude/work"
+        self.transcript(ONE, "Aislada", self.work, store=store)
+        self.running(ONE, "bg", store=store)
+        for args in (["work"], ["rename", "work", "job"], ["remove", "work"]):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "segundo plano"):
+                self.csw(*args)
+        self.assertEqual((self.login(), self.login(store)), ("main-refresh", "work-refresh"))
+        (store / "sessions/1.json").unlink()
+        self.csw("work")
 
     def test_session_of_an_isolated_account_is_brought_to_the_main_store(self):
         identifier = "dddd4444-0000-0000-0000-000000000004"

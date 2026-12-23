@@ -201,7 +201,7 @@ class ModelsTest(Accounts):
         self.assertEqual(csw.LIVE.read_bytes(), before)
         self.csw("model", "claude:main", "fable")  # new sessions start there
         self.assertEqual(self.live["model"], "fable")
-        for args in (("codex", "gpt-none"), ("codex",)):  # not offered, and nobody to ask
+        for args in (("codex", "gpt-none"), ("codex",), ("claude:work", "gpt-7")):  # not offered, and nobody to ask
             with self.assertRaises(ValueError):
                 self.csw("model", *args)
         self.assertEqual(csw.read_json(csw.resolve("codex"))["model"], "gpt-7")
@@ -236,11 +236,26 @@ class RouterTest(Accounts):
         before = csw.LIVE.read_bytes()
         with patch.object(csw, "ensure_router", return_value=False), self.assertRaisesRegex(ValueError, "no se ha cambiado nada"):
             self.csw("router", "on")
-        for name in ("main", "work"):
-            (csw.ROOT / f"settings.json.CLAUDE.{name}.bak").unlink()
-        with self.assertRaisesRegex(ValueError, "cuenta de Claude"):
+        for path in (csw.ROOT / "settings.json.CLAUDE.main.bak", csw.ROOT / ".credentials.json"):
+            path.unlink()
+        with self.assertRaisesRegex(ValueError, "/login"):
             self.csw("router", "on")
         self.assertEqual((csw.LIVE.read_bytes(), csw.router_key()), (before, ""))
+
+    def test_what_the_user_had_in_settings_is_not_lost(self):
+        mine = {"env": {"ANTHROPIC_API_KEY": "my-key", "ANTHROPIC_BASE_URL": "http://127.0.0.1:4000", "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "150000"},
+                "modelPicker": {"options": [{"model": "mine", "label": "mine"}]}, "model": "opus"}
+        csw.write_json(csw.LIVE, mine)
+        self.csw("init")
+        self.csw("model", "claude:main", "opus")
+        self.assertEqual(self.live, mine)  # with the router off, everything there is the user's
+        self.assertIn("antes-de-csw", self.csw("router", "on")[1])
+        self.assertNotIn("my-key", csw.LIVE.read_text())
+        copied = csw.ROOT / "settings.json.antes-de-csw"
+        self.assertEqual(csw.load_json(copied), mine)
+        self.csw("router", "off")
+        self.assertNotIn("antes-de-csw", self.csw("router", "on")[1])
+        self.assertEqual(csw.load_json(copied), mine)
 
     def test_each_model_goes_to_its_account(self):
         self.assertEqual(csw.route_model("deepseek-flash[1m]"), {
@@ -362,6 +377,11 @@ class UpgradeTest(Accounts):
         self.csw("init")
         self.assertEqual((path.read_bytes(), csw.profiles()), (before, [path]))
 
+    def test_a_damaged_account_is_named(self):
+        csw.atomic_write(csw.resolve("work"), "{damaged")
+        with self.assertRaisesRegex(ValueError, "settings.json.CLAUDE.work.bak"):
+            self.csw("list")
+
     def test_without_a_login_the_first_run_only_explains(self):
         for path in [*csw.profiles(), csw.ROOT / ".credentials.json"]:
             path.unlink()
@@ -391,6 +411,7 @@ class ClaudeLoginTest(Accounts):
                          {"mcpOAuth": {"keep": 1}, "claudeAiOauth": {"accessToken": "work", "refreshToken": "work-refresh"}})
         self.assertEqual(csw.load_json(csw.ROOT / ".claude.json"), {"userID": "keep", "oauthAccount": {"emailAddress": "work@example.invalid"}})
         self.assertEqual((csw.claude_login(), self.live["model"]), (csw.resolve("work"), "sonnet"))
+        self.assertEqual(csw.load_json(csw.ROOT / "accounts/claude/main/.claude.json"), {"oauthAccount": {"emailAddress": "main@example.invalid"}})
         # Claude Code renews the login while it is in use: that one is kept for the next time.
         self.credentials(csw.ROOT, "renewed")
         self.csw("1")
@@ -405,6 +426,47 @@ class ClaudeLoginTest(Accounts):
         with self.assertRaisesRegex(ValueError, "csw login claude:work"):
             self.csw("work")
         self.assertEqual((csw.LIVE.read_bytes(), self.login()), (before, "main-refresh"))
+
+    def test_a_login_that_cannot_be_read_now_is_not_replaced(self):
+        (csw.ROOT / ".credentials.json").write_text('{"claudeAiOauth": {"refr')  # Claude Code is writing it
+        with self.assertRaisesRegex(ValueError, "a medio escribir"):
+            self.csw("work")
+        self.credentials(csw.ROOT, "main")
+        self.csw("work")
+        self.assertEqual((self.login(), self.login(csw.ROOT / "accounts/claude/main")), ("work-refresh", "main-refresh"))
+
+    def test_a_switch_cut_short_can_be_repeated(self):
+        write = csw.atomic_write
+
+        def cut(path, text):
+            if path.name == ".claude-login":
+                raise KeyboardInterrupt
+            write(path, text)
+        with patch.object(csw, "atomic_write", cut), self.assertRaises(KeyboardInterrupt):
+            self.csw("work")
+        self.assertEqual((csw.claude_login(), self.login()), (csw.resolve("claude:main"), "work-refresh"))
+        self.csw("work")
+        self.assertEqual((csw.claude_login(), self.login()), (csw.resolve("work"), "work-refresh"))
+        self.assertEqual(self.login(csw.ROOT / "accounts/claude/main"), "main-refresh")
+
+    def test_a_login_made_without_csw_gets_an_account_before_another_takes_its_place(self):
+        for path in (csw.ROOT / "settings.json.CLAUDE.main.bak", csw.ROOT / ".claude-login"):
+            path.unlink()
+        with patch.object(csw.subprocess, "call", side_effect=lambda command, env: self.credentials(Path(env["CLAUDE_CONFIG_DIR"]), "new")):
+            self.csw("add", "claude", "new")
+        self.assertEqual((csw.claude_login(), self.login()), (csw.resolve("claude:main"), "main-refresh"))
+        (csw.ROOT / ".claude-login").unlink()  # its name is taken, perhaps by another login
+        self.assertIn("claude:main2", self.csw("list")[1])
+        self.assertEqual(csw.claude_login(), csw.resolve("claude:main2"))
+
+    def test_a_model_that_is_gone_is_never_taken_for_one_of_claude(self):
+        self.csw("codex")
+        csw.write_json(csw.model_cache(csw.resolve("codex")), {"models": [{"model": "gpt-9", "label": "9"}]})
+        self.assertEqual(self.opened("run", "claude:main")[0], ["--model", "opus"])
+        self.csw("claude:main")
+        self.assertEqual((self.live["model"], csw.starting_model(csw.resolve("claude:main"))), ("opus", "opus"))
+        csw.write_json(csw.resolve("work"), {"env": {}, "model": "gpt-6"})  # saved so by an older version
+        self.assertEqual(csw.starting_model(csw.resolve("work")), "default")
 
     def test_going_through_another_provider_keeps_the_claude_model(self):
         csw.write_json(csw.LIVE, {**self.live, "model": "fable"})  # chosen with /model
@@ -428,6 +490,9 @@ class ClaudeLoginTest(Accounts):
         self.assertFalse((directory / ".credentials.json").exists())
         self.assertEqual(csw.load_json(directory / ".claude.json"), {"mcpServers": {"mine": {"command": "x"}}})
         self.assertEqual(csw.claude_login(), csw.resolve("claude:main"))
+        self.csw("work")  # and so does the one that was in use
+        directory = Path(self.opened("run", "claude:main")[1]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(csw.load_json(directory / ".claude.json"), {"oauthAccount": {"emailAddress": "main"}, "mcpServers": {"mine": {"command": "x"}}})
 
     def test_renewing_the_login_in_use_renews_the_one_claude_code_reads(self):
         with patch.object(csw.subprocess, "call", return_value=0) as call:
@@ -457,6 +522,20 @@ class ClaudeLoginTest(Accounts):
         for account, name in (("two", "one"), ("codex", "x"), ("two", "Bad Name")):
             with self.subTest(account=account, name=name), self.assertRaises(ValueError):
                 self.csw("rename", account, name)
+
+    def test_a_rename_that_fails_halfway_is_undone(self):
+        replace = Path.replace
+        for busy in ("accounts/claude/work", "settings.json.CLAUDE.work.bak"):
+
+            def fail(path, target):
+                if path == csw.ROOT / busy:
+                    raise PermissionError("open in another program")
+                return replace(path, target)
+            with self.subTest(busy=busy), patch.object(Path, "replace", fail), self.assertRaises(OSError):
+                self.csw("rename", "work", "job")
+            self.csw("work")
+            self.assertEqual(self.login(), "work-refresh")
+            self.csw("claude:main")
 
 
 class OtherAccountsTest(Accounts):
@@ -541,23 +620,30 @@ class RemovalTest(Accounts):
     def test_an_account_in_use_stays(self):
         with self.assertRaisesRegex(ValueError, "en uso"):
             self.csw("remove", "claude:main")
-        with csw.account_lock(csw.resolve("codex")), self.assertRaisesRegex(ValueError, "sesión abierta"):
-            self.csw("remove", "codex")
+
+        def while_open(*_):
+            with self.assertRaisesRegex(ValueError, "sesión abierta con codex:main"):
+                self.csw("remove", "codex")
+            return 0
+        with patch.object(csw, "run_child", side_effect=while_open) as child:
+            self.csw("run", "codex")
+        child.assert_called_once()
         self.assertEqual(len(csw.profiles()), 4)
 
     def test_a_removal_that_fails_halfway_is_undone(self):
-        before = csw.resolve("codex").read_bytes()
-        directory = csw.account_directory(csw.resolve("codex"))[0]
+        path = csw.resolve("codex")
+        directory = csw.account_directory(path)[0]
         directory.mkdir(parents=True)
-        rename = Path.rename
+        before, replace = (path.read_bytes(), csw.offered(path)), Path.replace
 
-        def fail(path, target):
-            if path == directory:
+        def fail(source, target):
+            if source == path:
                 raise OSError("in use")
-            return rename(path, target)
-        with patch.object(Path, "rename", fail), self.assertRaises(OSError):
+            return replace(source, target)
+        with patch.object(Path, "replace", fail), self.assertRaises(OSError):
             self.csw("remove", "codex")
-        self.assertEqual((csw.resolve("codex").read_bytes(), self.services[-1][0]), (before, "enable"))
+        self.assertEqual((path.read_bytes(), csw.offered(path), directory.is_dir()), (*before, True))
+        self.assertEqual(self.services[-1], ("enable", "--now", "claude-code-proxy@codex-main.service"))
 
     def test_restoring_never_overwrites_nor_leaves_its_folder(self):
         self.csw("remove", "deepseek")
@@ -591,6 +677,12 @@ class RunTest(Accounts):
             self.assertNotIn(csw.router_key(), json.dumps(args))  # other users of a Linux machine can read arguments
         new = {path.name for path in set(csw.ROOT.rglob("*")) - before if path.is_file()}
         self.assertEqual({name for name in new if not name.endswith(".lock")}, {"router.key"})
+
+    def test_what_csw_says_never_mixes_with_the_answer_of_claude(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()), patch.object(csw, "run_child", return_value=0):
+            csw.main(["run", "deepseek", "--", "--bare", "-p", "hi"])  # it turns the router on
+        self.assertEqual((output.getvalue(), bool(csw.router_key())), ("", True))
 
     def test_a_bare_session_names_the_account_that_pays(self):
         args, environment = self.opened("run", "deepseek:main", "--", "--bare", "-p", "--safe-mode", "--model", "deepseek-flash[1m]")
