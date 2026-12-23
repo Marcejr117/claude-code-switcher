@@ -515,6 +515,7 @@ def router(action="status"):
         update_settings()
         systemctl("disable", "--now", ROUTER_UNIT)
         print("Enrutador apagado: Claude Code habla directamente con Anthropic y solo ofrece los modelos de Claude.")
+        print("Si una sesión en segundo plano se para con «No LLM gateway», síguela con csw open.")
     elif action == "restart":
         if not router_key():
             raise ValueError("El enrutador está apagado: csw router on")

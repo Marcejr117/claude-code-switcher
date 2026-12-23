@@ -115,7 +115,8 @@ It turns on with the first account that needs it and starts with the computer. N
 
 - A Claude account must be signed in, also when another provider answers.
 - Claude Code turns Remote Control off while a router is set. `csw router off` leaves Claude Code as if csw
-  were not there, with Claude's models only; `csw router on` comes back.
+  were not there, with Claude's models only; `csw router on` comes back. While it is off, background
+  sessions that went through it stop with `No LLM gateway`: go on with them with `csw open`.
 - With two accounts of one provider, the last one you chose with `csw <account>` answers for its models.
   A session opened with `csw run <account>` stays on the one it names.
 - Of a provider with hundreds of models (OrcaRouter), `/model` lists only the one you chose with
