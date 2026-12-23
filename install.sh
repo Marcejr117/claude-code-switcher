@@ -12,9 +12,9 @@ data_dir="${HOME}/.local/share/csw"
 with_proxy=0
 [ "${1:-}" = "--with-proxy" ] && with_proxy=1
 
-if ! python3 -c 'import tomllib' 2>/dev/null; then
+python="$(python3 -c 'import sys, tomllib; print(sys.executable)' 2>/dev/null)" || {
     echo "csw necesita python3 3.11 o posterior" >&2; exit 1
-fi
+}
 command -v claude >/dev/null || echo "aviso: no encuentro Claude Code; instálalo antes de usar csw: https://claude.com/claude-code" >&2
 
 temp="$(mktemp -d)"
@@ -29,9 +29,12 @@ fi
 # The modules first: csw loads them as it runs, and sessions already open may call it right now.
 install -d "$data_dir"
 install -m 644 "$here/modules"/*.py "$data_dir/"
-install -Dm 755 "$here/csw" "$bin_dir/csw"
+# csw and its service run on the Python just checked, which may not be the system's.
+sed "1s|.*|#!/usr/bin/env -S \"$python\"|" "$here/csw" > "$temp/csw"
+sed "s|^ExecStart=.*python3|ExecStart=\"$python\"|" "$here/contrib/systemd/csw-router.service" > "$temp/csw-router.service"
+install -Dm 755 "$temp/csw" "$bin_dir/csw"
 rm -f "$data_dir"/{hot,shared,deepseek_compat}.py  # left by earlier versions
-install -Dm 644 "$here/contrib/systemd/csw-router.service" "${HOME}/.config/systemd/user/csw-router.service"
+install -Dm 644 "$temp/csw-router.service" "${HOME}/.config/systemd/user/csw-router.service"
 command -v systemctl >/dev/null && systemctl --user daemon-reload || true
 # Skills that ship with csw (e.g. /delegar); other skills in that folder are left alone.
 mkdir -p "${HOME}/.claude/skills" && cp -R "$here/contrib/skills/." "${HOME}/.claude/skills/"

@@ -4,7 +4,7 @@
 #   From a clone:     .\install.ps1 [-WithProxy]
 # -WithProxy also installs the official claude-code-proxy build (needed for Codex and Cursor accounts).
 param([switch]$WithProxy, [string]$Ref = 'main')
-$ErrorActionPreference = 'Stop'
+& {  # a scope of its own: with iex, what it sets would stay in the user's terminal
 $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is far slower with the progress bar
 
 $binDir = Join-Path $HOME '.local\bin'
@@ -12,6 +12,7 @@ $dataDir = Join-Path $HOME '.local\share\csw'
 $temp = Join-Path ([IO.Path]::GetTempPath()) "csw-install-$PID"
 
 # The py launcher avoids the Microsoft Store python.exe stub.
+$ErrorActionPreference = 'Continue'  # a Python too old writes an error, and the next one is tried
 $python = $null
 foreach ($candidate in @(@('py', '-3'), @('python'))) {
     if (Get-Command $candidate[0] -ErrorAction SilentlyContinue) {
@@ -19,11 +20,14 @@ foreach ($candidate in @(@('py', '-3'), @('python'))) {
         if ($LASTEXITCODE -eq 0 -and $exe) { $python = $exe.Trim(); break }
     }
 }
+$ErrorActionPreference = 'Stop'
 if (-not $python) { throw 'csw necesita Python 3.11 o posterior. Instálalo con: winget install Python.Python.3.12' }
 if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
     Write-Warning 'No encuentro Claude Code. Instálalo antes de usar csw: https://claude.com/claude-code'
 }
 
+# .NET unzips and hashes: Windows PowerShell started from PowerShell 7 cannot use Expand-Archive nor Get-FileHash.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 try {
     New-Item -ItemType Directory -Force $binDir, $dataDir, $temp | Out-Null
     $here = $PSScriptRoot
@@ -31,7 +35,7 @@ try {
         # Run through irm | iex: fetch the repository instead of a clone.
         $zip = Join-Path $temp 'csw.zip'
         Invoke-WebRequest "https://github.com/Marcejr117/claude-code-switcher/archive/refs/heads/$Ref.zip" -OutFile $zip -UseBasicParsing
-        Expand-Archive $zip $temp -Force
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $temp)
         $here = (Get-ChildItem $temp -Directory | Select-Object -First 1).FullName
     }
 
@@ -66,20 +70,21 @@ try {
         $sums = Join-Path $temp 'proxy.sha256'
         Invoke-WebRequest "$base/claude-code-proxy-windows-$arch.sha256" -OutFile $sums -UseBasicParsing
         $expected = ((Get-Content $sums -Raw).Trim() -split '\s+')[0]
-        $actual = (Get-FileHash (Join-Path $temp $asset) -Algorithm SHA256).Hash
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $temp $asset))
+        $actual = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-'
         if ($actual -ne $expected) { throw "El hash de $asset no coincide con el publicado; no se instala el proxy" }
-        Expand-Archive (Join-Path $temp $asset) (Join-Path $temp 'proxy') -Force
+        [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $temp $asset), (Join-Path $temp 'proxy'))
         $target = Join-Path $binDir 'claude-code-proxy.exe'
         if (Test-Path $target) {
-            # A running proxy locks its exe, but Windows lets it be renamed; it keeps running until restarted.
-            Remove-Item "$target.old" -Force -ErrorAction SilentlyContinue
-            Move-Item $target "$target.old" -Force
+            # A running proxy locks its exe, but Windows lets it be renamed.
+            Move-Item $target "$target.old$PID" -Force
         }
         Copy-Item (Get-ChildItem (Join-Path $temp 'proxy') -Recurse -Filter 'claude-code-proxy.exe' | Select-Object -First 1).FullName $target
         Write-Host "claude-code-proxy instalado ($(& $target --version)). csw lo arranca cuando hace falta."
     }
 
     & (Join-Path $binDir 'csw.cmd') init
+    Remove-Item (Join-Path $binDir 'claude-code-proxy.exe.old*') -Force -ErrorAction SilentlyContinue  # init stopped it
 } finally {
     Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
 }
@@ -89,3 +94,4 @@ Write-Host 'Listo. Abre Claude Code como siempre (claude); con /model eliges el 
 Write-Host '  csw add <proveedor> <nombre>  añadir una cuenta: claude, codex, deepseek, glm, orcarouter o cursor'
 Write-Host '  csw                           tus cuentas y un menú'
 Write-Host '  csw help                      todas las órdenes'
+}
