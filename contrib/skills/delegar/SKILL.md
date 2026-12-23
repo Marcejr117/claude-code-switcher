@@ -22,8 +22,6 @@ Ejecutor por defecto: el que diga el dueño. Si no dice ninguno, `deepseek`. Las
    EOF
    ```
 
-   En Windows, desde Bash, el comando es `csw.cmd delegate …` (`csw` a secas no arranca allí).
-
    Varias órdenes independientes, sobre archivos distintos, pueden ir en paralelo (varias llamadas Bash a la vez). Dos órdenes que tocan el mismo archivo, nunca a la vez.
 5. **Revisa** solo lo que cambió: `git diff -- <archivos>`. Si hay pruebas o un compilador, ejecútalos tú.
 6. **Si falla o el diff no es lo pedido**, reformula y vuelve a lanzar (máximo 2 reintentos por orden):

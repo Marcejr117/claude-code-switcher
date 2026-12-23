@@ -35,15 +35,19 @@ try {
         $here = (Get-ChildItem $temp -Directory | Select-Object -First 1).FullName
     }
 
-    Copy-Item (Join-Path $here 'csw') (Join-Path $binDir 'csw') -Force
+    # The modules first: csw loads them as it runs, and sessions already open may call it right now.
     Copy-Item (Join-Path $here 'modules\*.py') $dataDir -Force
-    Copy-Item (Join-Path $here 'contrib\csw.ps1') $dataDir -Force
+    # cmd and PowerShell start it through csw.cmd; Git Bash, by its first line.
+    $csw = [IO.File]::ReadAllText((Join-Path $here 'csw')) -replace '^#![^\n]*', "#!/usr/bin/env -S `"$($python -replace '\\', '/')`""
+    [IO.File]::WriteAllText((Join-Path $binDir 'csw'), $csw)
+    Set-Content (Join-Path $binDir 'csw.cmd') "@`"$python`" `"%~dp0csw`" %*" -Encoding ASCII
+    foreach ($old in 'hot.py', 'shared.py', 'deepseek_compat.py', 'csw.ps1') {  # left by earlier versions
+        Remove-Item (Join-Path $dataDir $old) -Force -ErrorAction SilentlyContinue
+    }
     # Skills that ship with csw (e.g. /delegar); other skills in that folder are left alone.
     $skills = Join-Path $HOME '.claude\skills'
     New-Item -ItemType Directory -Force $skills | Out-Null
     Copy-Item (Join-Path $here 'contrib\skills\*') $skills -Recurse -Force
-    # cmd shim: works from cmd, PowerShell and Git Bash alike.
-    Set-Content (Join-Path $binDir 'csw.cmd') "@`"$python`" `"%~dp0csw`" %*" -Encoding ASCII
     Write-Host "csw instalado en $binDir (Python: $python)"
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -81,8 +85,7 @@ try {
 }
 
 Write-Host ''
-Write-Host 'Listo. Lo básico:'
-Write-Host '  csw list                     tus cuentas, numeradas'
-Write-Host '  csw 2                        cambiar a la cuenta 2'
-Write-Host '  csw add <proveedor> <nombre> añadir una cuenta (claude, codex, deepseek, glm, orcarouter)'
-Write-Host '  csw help                     el resto'
+Write-Host 'Listo. Abre Claude Code como siempre (claude); con /model eliges el modelo de cualquiera de tus cuentas.'
+Write-Host '  csw add <proveedor> <nombre>  añadir una cuenta: claude, codex, deepseek, glm, orcarouter o cursor'
+Write-Host '  csw                           tus cuentas y un menú'
+Write-Host '  csw help                      todas las órdenes'

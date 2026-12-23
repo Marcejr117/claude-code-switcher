@@ -1,14 +1,16 @@
-"""Loopback router: one Claude Code session, any model of any account.
+"""Local router: any model of any account inside one Claude Code session.
 
 Claude Code keeps its claude.ai login and sends every request here (ANTHROPIC_BASE_URL). Requests for
 Claude models go on to Anthropic untouched, with that same login; the rest go to the account that has
 the model, with its own key. So /model changes provider inside a session, an agent may use a model of
 another provider than its parent, and login-gated features (Chrome, connectors, skills) stay on.
 """
+import copy
 import http.server
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -19,9 +21,12 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portable  # noqa: E402
-from deepseek_compat import HOP_HEADERS, normalize_history  # noqa: E402
 
 ANTHROPIC = "https://api.anthropic.com"
+# Sessions without the Claude login (--bare) send this and the account that pays, instead of a real token.
+ACCOUNT = "Bearer csw/"
+HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+               "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length"}
 PLACEHOLDER = "DeferredToolPlaceholder"
 # Betas whose request shapes for_others() rewrites into the plain Messages API.
 TRANSLATED_BETAS = ("oauth-", "inline-tools-", "mid-conversation-tool-changes-", "advanced-tool-use-",
@@ -76,7 +81,7 @@ def for_others(payload):
     else:
         result.pop("tools", None)
         result.pop("tool_choice", None)
-    return normalize_history(result)[0]
+    return normalize_history(result)
 
 
 def loaded(item, declare):
@@ -86,6 +91,74 @@ def loaded(item, declare):
     declare(item.get("definition"))
     name = item.get("tool_name") or item.get("name") or (item.get("definition") or {}).get("name")
     return {"type": "text", "text": f"Tool {name} is loaded: call it directly."}
+
+
+def normalize_history(payload):
+    """Keep records of an earlier provider that this one would reject as text, without inventing results.
+
+    They are GLM's server-side tools, and tool calls that were interrupted before giving a result.
+    """
+    result = copy.deepcopy(payload)
+    messages = result.get("messages", [])
+    declared = {tool.get("name") for tool in result.get("tools", []) if isinstance(tool, dict)}
+    assistant_results = {block.get("tool_use_id") for message in messages
+                         if message.get("role") == "assistant" and isinstance(message.get("content"), list)
+                         for block in message["content"] if block.get("type") == "tool_result"}
+    legacy = set()
+    for message in messages:
+        if message.get("role") != "assistant" or not isinstance(message.get("content"), list):
+            continue
+        for block in message["content"]:
+            historical_server = block.get("name") in ("analyze_image", "webReader") or block.get("id") in assistant_results
+            if (isinstance(block.get("id"), str) and block["id"] and historical_server
+                    and (block.get("type") == "server_tool_use"
+                         or block.get("type") == "tool_use" and block.get("name") not in declared)):
+                legacy.add(block.get("id"))
+
+    groups = []
+    for message in messages:
+        content = message.get("content", [])
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        if groups and groups[-1][0] == message.get("role"):
+            groups[-1][1].extend(blocks)
+        else:
+            groups.append((message.get("role"), list(blocks)))
+    recorded_results = {block.get("tool_use_id") for _role, blocks in groups
+                        for block in blocks if block.get("type") == "tool_result"}
+    last_assistant = max((index for index, (role, _blocks) in enumerate(groups) if role == "assistant"), default=-1)
+    orphaned = set()
+    for index, (role, blocks) in enumerate(groups):
+        if role != "assistant":
+            continue
+        following = groups[index + 1][1] if index + 1 < len(groups) and groups[index + 1][0] == "user" else []
+        interrupted = any(block.get("type") == "text" and block.get("text") in
+                          ("[Request interrupted by user]", "[Request interrupted by user for tool use]")
+                          for block in following)
+        if index < last_assistant or interrupted:
+            orphaned.update(block.get("id") for block in blocks if block.get("type") == "tool_use"
+                            and isinstance(block.get("id"), str) and block["id"] not in recorded_results
+                            and block["id"] not in legacy)
+
+    for message in messages:
+        blocks = message.get("content")
+        if not isinstance(blocks, list):
+            continue
+        normalized = []
+        for block in blocks:
+            if block.get("type") in ("server_tool_use", "tool_use") and block.get("id") in legacy:
+                normalized.append({"type": "text", "text": "[Historical GLM server tool: " + str(block.get("name")) + "]"})
+            elif block.get("type") == "tool_result" and block.get("tool_use_id") in legacy:
+                content = block.get("content", "")
+                text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+                normalized.append({"type": "text", "text": "[Historical server-tool result]\n" + text})
+            elif block.get("type") == "tool_use" and block.get("id") in orphaned:
+                normalized.append({"type": "text", "text":
+                                   "[Historical tool call. No execution result was recorded.]\n" +
+                                   json.dumps(block, ensure_ascii=False)})
+            else:
+                normalized.append(block)
+        message["content"] = normalized
+    return result
 
 
 def without_foreign_thinking(payload):
@@ -108,7 +181,7 @@ def error_body(message, kind="invalid_request_error"):
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     key = ""  # first path segment: only sessions configured by csw know it
-    route = staticmethod(lambda model: None)  # model -> {"url", "token", "account"} or None for Anthropic
+    route = staticmethod(lambda model, account=None: None)  # {"url", "token", "account"[, "model"]}, or None for Anthropic
     revive = staticmethod(lambda account: False)  # start a stopped local proxy; True if it is up now
 
     def log_message(self, _format, *_args):
@@ -154,9 +227,15 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             if body and urllib.parse.urlsplit(path).path.startswith("/v1/messages"):
                 payload = json.loads(body)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS}
-            route = self.route(payload.get("model")) if payload else None
+            token = self.headers.get("Authorization") or ""
+            account = token.removeprefix(ACCOUNT) if token.startswith(ACCOUNT) else None
+            route = self.route(payload.get("model"), account) if payload else None
             if route:
                 self.to_other(route, path, payload, headers)
+            elif account and payload:
+                self.answer(400, error_body(f"csw: no existe la cuenta {account}"))
+            elif account:
+                self.answer(404, error_body("Not found", "not_found_error"))
             else:
                 self.to_anthropic(path, body, payload, headers)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -185,7 +264,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         headers["Authorization"] = "Bearer " + route["token"]
         for name in [k for k in headers if k.lower() == "anthropic-beta"]:
             headers[name] = ",".join(b for b in headers[name].split(",") if not b.strip().startswith(TRANSLATED_BETAS))
-        body = json.dumps(for_others(payload), ensure_ascii=False).encode()
+        body = json.dumps(for_others({**payload, "model": route.get("model") or payload.get("model")}), ensure_ascii=False).encode()
         try:
             response = self.open(route["url"], path, body, headers)
         except urllib.error.URLError:
@@ -228,20 +307,20 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
 
 
+class RouterServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128  # dozens of agents may connect at once; the default queues five
+    # On Windows this option lets a second process listen on the same port, and take its requests.
+    allow_reuse_address = os.name != "nt"
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):  # a client that hung up is no error
+            super().handle_error(request, client_address)
+
+
 def serve(port, key, route, revive):
     handler = type("Handler", (RouterHandler,), {"key": key, "route": staticmethod(route), "revive": staticmethod(revive)})
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
-    server.daemon_threads = True
-    server.serve_forever()
-
-
-def renew_models(api):
-    while True:
-        try:
-            api.publish_router_models()
-        except Exception as error:  # the lists can wait an hour; requests cannot stop
-            print(json.dumps({"models_error": type(error).__name__}), flush=True)
-        time.sleep(3600)
+    RouterServer(("127.0.0.1", port), handler).serve_forever()
 
 
 def load_api():
@@ -250,6 +329,15 @@ def load_api():
     api = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(api)
     return api
+
+
+def renew_models(api):
+    while True:
+        try:
+            api.renew_models()
+        except Exception as error:  # the lists can wait an hour; requests cannot stop
+            print(json.dumps({"models_error": type(error).__name__}), flush=True)
+        time.sleep(3600)
 
 
 if __name__ == "__main__":

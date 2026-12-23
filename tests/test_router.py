@@ -1,6 +1,7 @@
 """csw router. Local fake providers only; no account or network."""
 import http.server
 import json
+import socket
 import threading
 import unittest
 from unittest.mock import patch
@@ -9,8 +10,7 @@ import urllib.request
 
 import test_csw
 
-csw = test_csw.csw
-router = csw.support_module("router")
+router = test_csw.csw.support_module("router")
 
 
 class Upstream(http.server.BaseHTTPRequestHandler):
@@ -18,7 +18,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"]))
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.server.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
         status, answer = self.server.answers.pop(0) if self.server.answers else (200, b"data: hi\n\n")
         self.send_response(status)
@@ -26,10 +26,12 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(answer)
 
+    do_GET = do_POST
+
 
 class RouterTest(unittest.TestCase):
-    def serve(self, handler):
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    def serve(self, handler, server=http.server.ThreadingHTTPServer):
+        server = server(("127.0.0.1", 0), handler)
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
@@ -40,14 +42,22 @@ class RouterTest(unittest.TestCase):
     def setUp(self):
         self.anthropic, self.other = self.serve(Upstream), self.serve(Upstream)
         self.enterContext(patch.object(router, "ANTHROPIC", self.anthropic.url))
-        self.enterContext(patch("builtins.print"))
-        route = lambda model: {"url": self.other.url, "token": "other-key", "account": "codex:x"} if model == "gpt-x" else None
-        self.router = self.serve(type("H", (router.RouterHandler,), {"key": "s3cret", "route": staticmethod(route)}))
+        self.printed = self.enterContext(patch("builtins.print"))
+        self.revived = []
 
-    def post(self, payload, prefix="/s3cret", path="/v1/messages?beta=true"):
-        body = json.dumps(payload, indent=1).encode()  # unusual spacing: proves the bytes are untouched
+        def route(model, account):
+            if account not in (None, "codex:x") or not account and model != "gpt-x":
+                return None
+            target = {"url": self.other.url, "token": "other-key", "account": "codex:x"}
+            return {**target, "model": "gpt-x"} if model.startswith("claude-") else target
+        self.router = self.serve(type("H", (router.RouterHandler,), {
+            "key": "s3cret", "route": staticmethod(route), "revive": staticmethod(lambda account: self.revived.append(account))}),
+            router.RouterServer)
+
+    def send(self, payload, prefix="/s3cret", path="/v1/messages?beta=true", login="claude-login"):
+        body = json.dumps(payload, indent=1).encode() if payload is not None else None  # unusual spacing: proves the bytes are untouched
         request = urllib.request.Request(self.router.url + prefix + path, data=body, headers={
-            "Authorization": "Bearer claude-login", "anthropic-beta": "oauth-2025-04-20,effort-2025-11-24,inline-tools-2026-09-15"})
+            "Authorization": "Bearer " + login, "anthropic-beta": "oauth-2025-04-20,effort-2025-11-24,inline-tools-2026-09-15"})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status, dict(response.headers), response.read(), body
@@ -55,16 +65,18 @@ class RouterTest(unittest.TestCase):
             return error.code, dict(error.headers), error.read(), body
 
     def test_claude_requests_pass_untouched_with_the_login(self):
-        status, headers, answer, sent = self.post({"model": "claude-opus-5-5", "messages": [], "safeguards": 1})
+        status, headers, answer, sent = self.send({"model": "claude-opus-5-5", "messages": [], "safeguards": 1})
         path, seen, body = self.anthropic.seen[0]
         self.assertEqual((status, answer, path, body), (200, b"data: hi\n\n", "/v1/messages?beta=true", sent))
         self.assertEqual(seen["authorization"], "Bearer claude-login")
         self.assertIn("oauth-2025-04-20", seen["anthropic-beta"])
         self.assertIn("anthropic-ratelimit-unified-status", {k.lower() for k in headers})
+        self.send(None, path="/api/oauth/profile")  # what is not a message also goes to Anthropic
+        self.assertEqual(self.anthropic.seen[1][0], "/api/oauth/profile")
         self.assertFalse(self.other.seen)
 
     def test_other_models_get_their_own_key_and_never_the_claude_login(self):
-        self.post({"model": "gpt-x", "messages": [{"role": "user", "content": "hi"}], "safeguards": 1})
+        self.send({"model": "gpt-x", "messages": [{"role": "user", "content": "hi"}], "safeguards": 1})
         _path, seen, body = self.other.seen[0]
         self.assertEqual(seen["authorization"], "Bearer other-key")
         self.assertNotIn("claude-login", json.dumps(seen))
@@ -72,34 +84,72 @@ class RouterTest(unittest.TestCase):
         self.assertNotIn("safeguards", json.loads(body))
         self.assertFalse(self.anthropic.seen)
 
+    def test_a_session_without_the_login_never_leaves_the_account_it_names(self):
+        for model, sent in (("gpt-x", "gpt-x"), ("claude-haiku-4-5", "gpt-x"), ("gpt-new", "gpt-new")):
+            self.assertEqual(self.send({"model": model, "messages": []}, login="csw/codex:x")[0], 200)
+            _path, seen, body = self.other.seen.pop()
+            self.assertEqual((seen["authorization"], json.loads(body)["model"]), ("Bearer other-key", sent))
+        status, _, answer, _ = self.send({"model": "gpt-x", "messages": []}, login="csw/codex:gone")
+        self.assertEqual((status, json.loads(answer)["error"]["message"]), (400, "csw: no existe la cuenta codex:gone"))
+        self.assertEqual(self.send(None, path="/api/oauth/profile", login="csw/codex:x")[0], 404)
+        self.assertFalse(self.anthropic.seen or self.other.seen)
+
     def test_without_the_secret_path_nothing_is_forwarded(self):
         for prefix in ("", "/wrong", "/s3cretX"):
-            self.assertEqual(self.post({"model": "gpt-x", "messages": []}, prefix=prefix)[0], 404)
+            self.assertEqual(self.send({"model": "gpt-x", "messages": []}, prefix=prefix)[0], 404)
         self.assertFalse(self.other.seen or self.anthropic.seen)
+        self.assertEqual(self.send(None, prefix="", path="/healthz")[0], 200)
 
     def test_foreign_reasoning_is_dropped_only_when_anthropic_rejects_it(self):
         payload = {"model": "claude-opus-5-5", "messages": [{"role": "assistant", "content": [
             {"type": "thinking", "thinking": "x", "signature": "other"}, {"type": "text", "text": "answer"}]}]}
         self.anthropic.answers = [(400, b'{"error":{"message":"Invalid `signature` in `thinking` block"}}')]
-        self.assertEqual(self.post(payload)[0], 200)
+        self.assertEqual(self.send(payload)[0], 200)
         retried = json.loads(self.anthropic.seen[1][2])
         self.assertEqual(retried["messages"][0]["content"], [{"type": "text", "text": "answer"}])
         self.anthropic.answers = [(400, b'{"error":{"message":"other problem"}}')]
-        status, _, answer, _ = self.post(payload)
+        status, _, answer, _ = self.send(payload)
         self.assertEqual((status, answer), (400, b'{"error":{"message":"other problem"}}'))
         self.assertEqual(len(self.anthropic.seen), 3)
 
     def test_errors_of_other_accounts_do_not_look_like_the_claude_login(self):
         self.other.answers = [(401, b'{"error":{"message":"expired"}}'), (413, b"{}"), (429, b'{"error":{"message":"slow down"}}')]
         payload = {"model": "gpt-x", "messages": []}
-        status, _, answer, _ = self.post(payload)
+        status, _, answer, _ = self.send(payload)
         self.assertEqual(status, 400)
         self.assertIn("csw login codex:x", answer.decode())
-        status, _, answer, _ = self.post(payload)
+        status, _, answer, _ = self.send(payload)
         self.assertEqual((status, json.loads(answer)["error"]["message"]), (400, "prompt is too long"))
-        status, headers, _, _ = self.post(payload)
+        status, headers, _, _ = self.send(payload)
         self.assertEqual(status, 429)
         self.assertFalse(any(k.lower().startswith("anthropic-ratelimit") for k in headers))
+
+    def test_an_account_that_does_not_answer_is_revived_once_and_then_explained(self):
+        self.other.shutdown()
+        self.other.server_close()
+        status, _, answer, _ = self.send({"model": "gpt-x", "messages": []})
+        self.assertEqual((status, self.revived), (502, ["codex:x"]))
+        self.assertIn("no se pudo contactar con el proveedor", answer.decode())
+        logged = " ".join(str(call) for call in self.printed.call_args_list)
+        self.assertNotIn("other-key", logged)
+        self.assertNotIn("claude-login", logged)
+
+    def test_a_second_router_cannot_take_the_port(self):
+        with self.assertRaises(OSError):
+            router.RouterServer(self.router.server_address, router.RouterHandler)
+
+    def test_a_client_that_hangs_up_is_no_error(self):
+        with socket.create_connection(self.router.server_address) as client:
+            client.sendall(b"POST /s3cret/v1/messages HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
+        self.assertEqual(self.send(None, prefix="", path="/healthz")[0], 200)
+
+
+class TranslationTest(unittest.TestCase):
+    """What other providers would reject, rewritten into the plain Messages API."""
+
+    @staticmethod
+    def blocks(payload):
+        return [block for message in payload["messages"] if isinstance(message["content"], list) for block in message["content"]]
 
     def test_anthropic_only_shapes_become_the_plain_api(self):
         tool = lambda name, **extra: {"name": name, "input_schema": {"type": "object"}, **extra}
@@ -120,91 +170,42 @@ class RouterTest(unittest.TestCase):
         self.assertIn("<system-reminder>\nnote", result["messages"][0]["content"][1]["text"])
         self.assertEqual({b["type"] for b in result["messages"][2]["content"][0]["content"]}, {"text"})
 
+    def test_server_tools_of_glm_become_text_and_keep_their_result(self):
+        def history(kind, name, **extra):
+            return {"messages": [{"role": "user", "content": "look"}, {"role": "assistant", "content": [
+                {"type": kind, "id": "old", "name": name, "input": {}},
+                {"type": "tool_result", "tool_use_id": "old", "content": "A blue square."}]}, {"role": "user", "content": "go on"}], **extra}
+        for kind, name in (("server_tool_use", "analyze_image"), ("tool_use", "webReader"), ("server_tool_use", "any_other")):
+            with self.subTest(kind=kind, name=name):
+                payload = history(kind, name)
+                before = json.dumps(payload)
+                result = router.normalize_history(payload)
+                self.assertEqual({block["type"] for block in self.blocks(result)}, {"text"})
+                self.assertIn("A blue square.", json.dumps(result))
+                self.assertEqual(json.dumps(payload), before)  # the original is not touched
+                self.assertEqual(router.normalize_history(result), result)
+        mine = history("tool_use", "webReader", tools=[{"name": "webReader"}])  # a tool of this session with that name
+        self.assertEqual(router.normalize_history(mine), mine)
 
-class RoutedSessionsTest(unittest.TestCase):
-    def setUp(self):
-        test_csw.ProfilesTest.setUp(self)
-        csw.switch("claude")
-        self.calls = []
-        self.enterContext(patch.object(csw, "systemctl", side_effect=lambda *a, **k: self.calls.append(a)))
-        self.enterContext(patch.object(csw, "proxy_ready", return_value=True))
-        self.enterContext(patch.object(csw, "authenticated", return_value=True))  # check_proxy itself is real
-        self.enterContext(patch("builtins.print"))
-        directory = csw.ROOT / "run-settings"
-        directory.mkdir()
-        self.snapshot = directory / "session-codex.json"
-        csw.write_json(self.snapshot, {**self.proxy, "apiKeyHelper": ""})
+    def test_an_interrupted_call_is_told_without_inventing_its_result(self):
+        call = {"role": "assistant", "content": [{"type": "tool_use", "id": "old", "name": "Read", "input": {"file_path": "fixture.txt"}}]}
+        for later in ([{"role": "user", "content": "go on"}, {"role": "assistant", "content": "later"}, {"role": "user", "content": "ok"}],
+                      [{"role": "user", "content": "[Request interrupted by user]"}, {"role": "user", "content": "ok"}]):
+            with self.subTest(later=later):
+                block = self.blocks(router.normalize_history({"messages": [call, *later]}))[0]
+                self.assertEqual(block["type"], "text")
+                self.assertIn("No execution result was recorded", block["text"])
+                self.assertIn("fixture.txt", block["text"])
 
-    def test_on_offers_every_model_and_off_restores_everything(self):
-        before, snapshot = csw.read_json(csw.LIVE), self.snapshot.read_bytes()
-        csw.main(["router", "on"])
-        live = csw.read_json(csw.LIVE)
-        self.assertEqual(live["env"]["ANTHROPIC_BASE_URL"], csw.native_url())
-        self.assertEqual(live["env"]["ANTHROPIC_AUTH_TOKEN"], "")
-        self.assertEqual(csw.provider(live), "Claude sub")  # native: agents keep their model, no guards
-        offered = [o["model"] for o in live["modelPicker"]["options"]]
-        self.assertEqual(offered, ["gpt-5.6-sol", "deepseek-v4-pro[1m]"])
-        self.assertFalse(live["modelPicker"]["replaceBuiltInOptions"])
-        moved = csw.read_json(self.snapshot)  # a session created on Codex can now change provider too
-        self.assertEqual((moved["env"]["ANTHROPIC_BASE_URL"], moved["env"]["ANTHROPIC_AUTH_TOKEN"], moved["model"]),
-                         (csw.native_url(), "", "gpt-5.6-sol"))
-        self.assertIn(("enable", csw.ROUTER_UNIT), self.calls)
-        csw.main(["router", "off"])
-        self.assertEqual(csw.read_json(csw.LIVE), before)
-        self.assertEqual(self.snapshot.read_bytes(), snapshot)
-        self.assertEqual(csw.native_url(), "https://api.anthropic.com")
-
-    def test_models_are_routed_to_their_account(self):
-        csw.main(["router", "on"])
-        self.assertIsNone(csw.route_model("claude-opus-5-5"))
-        self.assertIsNone(csw.route_model("unknown"))
-        self.assertEqual(csw.route_model("deepseek-v4-pro")["token"], "test-deepseek-key")
-        self.assertEqual(csw.route_model("gpt-5.6-sol-fast")["account"], "codex")
-        live = csw.read_json(csw.LIVE)
-        self.assertEqual(csw.normalize_model("deepseek-v4-pro", live), "deepseek-v4-pro[1m]")
-        with self.assertRaises(ValueError):
-            csw.normalize_model("gpt-nonexistent", live)
-
-    def test_choosing_another_account_only_changes_the_starting_model(self):
-        csw.main(["router", "on"])
-        profile = csw.resolve("deepseek").read_bytes()
-        csw.switch("deepseek")
-        self.assertEqual(csw.read_json(csw.LIVE)["model"], "deepseek-v4-pro[1m]")
-        self.assertEqual((csw.read_json(csw.LIVE)["env"]["ANTHROPIC_BASE_URL"], csw.active()), (csw.native_url(), csw.ALIASES["claude"]))
-        self.assertEqual(csw.resolve("deepseek").read_bytes(), profile)
-        csw.main(["router", "off"])
-        self.assertEqual(csw.read_json(csw.LIVE)["model"], "default")  # Claude alone does not have that model
-
-    def test_run_starts_native_on_that_model_but_bare_goes_direct(self):
-        csw.main(["router", "on"])
-        def settings(*args):
-            with patch.object(csw, "run_child", return_value=0) as call:
-                csw.run_claude(list(args))
-            command = call.call_args.args[0]
-            return command, csw.read_json(csw.Path(command[command.index("--settings") + 1]))
-        command, data = settings("codex", "--", "-p", "x")
-        self.assertEqual((data["env"]["ANTHROPIC_BASE_URL"], data["model"]), (csw.native_url(), "gpt-5.6-sol"))
-        self.assertFalse(any(a.startswith("--mcp-config") for a in command))  # the built-in browser is on
-        _, data = settings("deepseek", "--", "--bare", "-p", "x")
-        self.assertEqual(data["env"]["ANTHROPIC_AUTH_TOKEN"], "test-deepseek-key")
-
-    def test_claude_account_keeps_working_with_the_router_on(self):
-        csw.main(["router", "on"])
-        csw.main(["router", "on"])  # again, now from a live configuration that points to the router
-        csw.switch("claude")
-        with patch.object(csw, "run_child", return_value=0) as call:
-            self.assertEqual(csw.run_claude(["claude", "--chrome"]), 0)
-        self.assertEqual(call.call_args.args[0][-1], "--chrome")
-        with patch.object(csw.subprocess, "call", return_value=0):
-            self.assertEqual(csw.main(["login", "claude"]), 0)
-        with patch.object(csw, "ensure_router", return_value=False), self.assertRaisesRegex(ValueError, "router restart"):
-            csw.run_claude(["claude"])
-
-    def test_a_router_that_does_not_start_changes_nothing(self):
-        before = csw.LIVE.read_bytes()
-        with patch.object(csw, "ensure_router", return_value=False), self.assertRaisesRegex(ValueError, "no se ha cambiado nada"):
-            csw.main(["router", "on"])
-        self.assertEqual((csw.LIVE.read_bytes(), csw.router_key()), (before, ""))
+    def test_the_calls_in_progress_and_normal_history_are_unchanged(self):
+        use = lambda identifier: {"type": "tool_use", "id": identifier, "name": "Read", "input": {}}
+        done = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "OK"}]}
+        for messages in ([{"role": "assistant", "content": [{"type": "thinking", "thinking": "x", "signature": "keep"}, use("a"),
+                                                            {"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}}]}, done],
+                         [{"role": "assistant", "content": [use("a"), use("b")]}, done],  # b is still running
+                         [{"role": "assistant", "content": [use("a")]}, {"role": "assistant", "content": "more"}, {"role": "user", "content": "x"}]):
+            with self.subTest(messages=messages):
+                self.assertEqual(router.normalize_history({"messages": messages}), {"messages": messages})
 
 
 if __name__ == "__main__":

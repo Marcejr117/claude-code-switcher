@@ -1,1135 +1,750 @@
-"""Regression tests use temporary profiles and never contact provider APIs."""
-import copy
+"""csw itself. Temporary accounts only: no provider, login, service or program of this machine is touched."""
+import contextlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
-import sys
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+import urllib.error
 
 CSW_PATH = os.environ.get("CSW_BIN", str(Path(__file__).resolve().parent.parent / "csw"))
 loader = importlib.machinery.SourceFileLoader("csw", CSW_PATH)
-spec = importlib.util.spec_from_loader(loader.name, loader)
-csw = importlib.util.module_from_spec(spec)
+csw = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(csw)
 
+MINE = {"hooks": [{"type": "command", "command": "mine"}]}
 
-class ProfilesTest(unittest.TestCase):
+
+class Accounts(unittest.TestCase):
+    """Two Claude accounts, main in use, one of Codex and one of DeepSeek. The router is off."""
+
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="csw-test-")
-        self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
-        for name, value in {"ROOT": root, "LIVE": root / "settings.json",
-                            "ACTIVE": root / ".settings-active", "NAMES": root / "settings.names",
-                            "CONFIG_ROOT": root / "proxy-config",
-                            "CODEX_NATIVE_CONFIG": root / "codex.config.toml",
-                            "CODEX_NATIVE_CATALOG": root / "codex.models.json"}.items():
-            p = patch.object(csw, name, value)
-            p.start()
-            self.addCleanup(p.stop)
-        # A developer running the tests from a csw run session must not switch the hooks off.
-        clean = patch.dict(os.environ)
-        clean.start()
-        self.addCleanup(clean.stop)
-        for key in ("CSW_SHARED_DISABLED", "CSW_HOT_ID", "CSW_HOT_REVISION"):
-            os.environ.pop(key, None)
-        # Never run the developer's Codex CLI.
-        p = patch.object(csw, "refresh_codex_catalog")
-        p.start()
-        self.addCleanup(p.stop)
-        # Service assertions describe the systemd calls; Windows has its own test below.
-        p = patch.object(csw.portable_module(), "WINDOWS", False)
-        p.start()
-        self.addCleanup(p.stop)
-        self.direct = {
-            "env": {"ANTHROPIC_AUTH_TOKEN": "test-deepseek-key", "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
-                    "ANTHROPIC_MODEL": "deepseek-v4-pro", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432",
-                    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash", "SHARED_PATH": "/new/path"},
-            "model": "sonnet", "effortLevel": "high", "hooks": {"SessionStart": ["new-hook"]},
-            "permissions": {"deny": ["example"]}, "enabledPlugins": {"example": True},
-            "modelSettings": {"keep": True}, "theme": "new",
-        }
-        self.native = {"env": {"SHARED_PATH": "/old/path"}, "model": "opus", "theme": "old"}
-        self.proxy = {"env": {"ANTHROPIC_AUTH_TOKEN": "unused", "ANTHROPIC_BASE_URL": "http://127.0.0.1:18765",
-                              "ANTHROPIC_MODEL": "gpt-5.6-sol", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "272000"},
-                      "model": "gpt-5.6-sol"}
-        for path, data in [(csw.LIVE, self.direct), (root / csw.ALIASES["deepseek"], self.direct),
-                           (root / csw.ALIASES["claude"], self.native), (root / csw.ALIASES["codex"], self.proxy)]:
-            csw.write_json(path, data)
-        csw.atomic_write(csw.ACTIVE, csw.ALIASES["deepseek"] + "\n")
-        csw.atomic_write(csw.NAMES, "settings.json.old\tSnapshot viejo\n")
-        csw.write_json(root / ".credentials.json", {"claudeAiOauth": {
-            "accessToken": "synthetic-native-access", "expiresAt": (csw.time.time() + 3600) * 1000}})
-        (root / "model-catalogs").mkdir()
-        for name, model in (("deepseek", "deepseek-v4-pro"), ("codex", "gpt-5.6-sol")):
-            csw.write_json(csw.model_cache(csw.resolve(name)), {"source": "Synthetic fixture",
-                "fetched_at": int(csw.time.time()), "models": [{"model": model, "label": model}]})
-        no_external_sessions = patch.object(csw, "legacy_session_running", return_value=False)
-        no_external_sessions.start()
-        self.addCleanup(no_external_sessions.stop)
-
-    def test_switch_preserves_shared_configuration_and_removes_credentials(self):
-        csw.switch("claude")
-        data = csw.read_json(csw.LIVE)
-        for key in ("permissions", "enabledPlugins", "modelSettings", "theme"):
-            self.assertEqual(data[key], self.direct[key])
-        self.assertEqual(data["hooks"]["SessionStart"][0], "new-hook")
-        self.assertEqual(data["env"]["SHARED_PATH"], "/new/path")
-        self.assertEqual(data["env"]["ANTHROPIC_AUTH_TOKEN"], "")
-        # The primary login is Claude Code's own: no pinned token or endpoint.
-        self.assertEqual(data["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "")
-        self.assertEqual(data["env"]["ANTHROPIC_BASE_URL"], "")
-        self.assertEqual(data["model"], "opus[1m]")
-        self.assertEqual(csw.active(), csw.ALIASES["claude"])
-
-    def test_republishing_primary_claude_drops_a_previously_pinned_token(self):
-        csw.switch("claude")
-        live = csw.read_json(csw.LIVE)
-        live["env"].update(CLAUDE_CODE_OAUTH_TOKEN="old-pinned", CLAUDE_CODE_OAUTH_SCOPES="user:inference",
-                           ANTHROPIC_BASE_URL="https://api.anthropic.com")
-        csw.write_json(csw.LIVE, live)
-        csw.switch("claude")
-        env = csw.read_json(csw.LIVE)["env"]
-        self.assertEqual((env["CLAUDE_CODE_OAUTH_TOKEN"], env["CLAUDE_CODE_OAUTH_SCOPES"], env["ANTHROPIC_BASE_URL"]),
-                         ("", "", ""))
-
-    def test_claude_account_switch_swaps_the_native_login_and_pins_nothing(self):
-        # Every Claude account becomes the login Claude Code itself uses and renews:
-        # a token pinned in settings.json expired and turned Claude in Chrome off.
-        root = csw.ROOT
-        csw.write_json(root / ".credentials.json", {"mcpOAuth": {"keep": 1}, "claudeAiOauth": {
-            "accessToken": "main-access", "refreshToken": "main-refresh"}})
-        csw.write_json(root / ".claude.json", {"userID": "keep", "oauthAccount": {"emailAddress": "main@example.invalid"}})
-        csw.write_json(root / "settings.json.CLAUDE.work.bak", self.native)
-        (root / "accounts/claude/work").mkdir(parents=True)
-        csw.write_json(root / "accounts/claude/work/.credentials.json", {"claudeAiOauth": {
-            "accessToken": "work-access", "refreshToken": "work-refresh"}})
-        csw.write_json(root / "accounts/claude/work/.claude.json", {"oauthAccount": {"emailAddress": "work@example.invalid"}})
-
-        csw.switch("claude:work")
-        self.assertEqual(csw.load_json(root / ".credentials.json"), {"mcpOAuth": {"keep": 1}, "claudeAiOauth": {
-            "accessToken": "work-access", "refreshToken": "work-refresh"}})
-        self.assertEqual(csw.load_json(root / ".claude.json"),
-                         {"userID": "keep", "oauthAccount": {"emailAddress": "work@example.invalid"}})
-        env = csw.read_json(csw.LIVE)["env"]
-        self.assertEqual((env["CLAUDE_CODE_OAUTH_TOKEN"], env["CLAUDE_CODE_OAUTH_SCOPES"], env["ANTHROPIC_BASE_URL"]), ("", "", ""))
-        self.assertEqual(csw.native_environment(csw.resolve("claude:work"))["CLAUDE_CONFIG_DIR"], str(root))  # login and run use ROOT now
-
-        # Claude renewed the work login while it was selected; another provider in between changes nothing.
-        csw.write_json(root / ".credentials.json", {"claudeAiOauth": {"accessToken": "work-renewed", "refreshToken": "work-refresh-2"}})
-        csw.switch("deepseek")
-        self.assertEqual(csw.claude_login(), "settings.json.CLAUDE.work.bak")
-        csw.switch("claude")
-        self.assertEqual(csw.load_json(root / ".credentials.json")["claudeAiOauth"]["refreshToken"], "main-refresh")
-        self.assertEqual(csw.load_json(root / ".claude.json")["oauthAccount"]["emailAddress"], "main@example.invalid")
-        self.assertEqual(csw.load_json(root / "accounts/claude/work/.credentials.json")["claudeAiOauth"]["refreshToken"], "work-refresh-2")
-        self.assertTrue(Path(csw.native_environment(csw.resolve("claude:work"))["CLAUDE_CONFIG_DIR"]).as_posix().endswith("accounts/claude/work"))
-
-    def test_claude_account_without_login_changes_nothing(self):
-        csw.write_json(csw.ROOT / "settings.json.CLAUDE.work.bak", self.native)
-        before = (csw.LIVE.read_bytes(), (csw.ROOT / ".credentials.json").read_bytes())
-        with self.assertRaisesRegex(ValueError, "csw login claude:work"):
-            csw.switch("claude:work")
-        self.assertEqual(before, (csw.LIVE.read_bytes(), (csw.ROOT / ".credentials.json").read_bytes()))
-        self.assertEqual(csw.active(), csw.ALIASES["deepseek"])
-
-    def test_other_providers_get_the_chrome_extension_as_mcp_server(self):
-        config = csw.ROOT / ".claude.json"
-        csw.write_json(config, {"mcpServers": {"mine": {"command": "x"}}})
-        csw.switch("deepseek")
-        servers = csw.load_json(config)["mcpServers"]
-        self.assertEqual(servers["chrome"]["args"], ["--claude-in-chrome-mcp"])
-        csw.switch("claude")  # native Claude has its own integration: no duplicate tools
-        self.assertEqual(csw.load_json(config)["mcpServers"], {"mine": {"command": "x"}})
-        with patch.object(csw, "run_child", return_value=0) as call:
-            csw.run_claude(["deepseek", "--", "-p", "hello"])
-            external = call.call_args.args[0]
-            csw.run_claude(["claude", "--", "-p", "hello"])
-        self.assertEqual(json.loads(next(a for a in external if a.startswith("--mcp-config=")).split("=", 1)[1]),
-                         {"mcpServers": {"chrome": csw.chrome_server()}})
-        self.assertEqual(external[-2:], ["-p", "hello"])
-        self.assertFalse(any(a.startswith("--mcp-config") for a in call.call_args.args[0]))
-
-    def test_chrome_server_skips_site_prompts_only_in_bypass(self):
-        bypass = {"permissions": {"defaultMode": "bypassPermissions"}}
-        self.assertTrue(csw.starts_in_bypass(bypass))
-        self.assertFalse(csw.starts_in_bypass(bypass, ["--permission-mode", "default"]))
-        self.assertFalse(csw.starts_in_bypass(bypass, ["--permission-mode=plan"]))
-        self.assertTrue(csw.starts_in_bypass({}, ["--dangerously-skip-permissions"]))
-        self.assertFalse(csw.starts_in_bypass({}))
-        self.assertNotIn("env", csw.chrome_server())
-        live = csw.read_json(csw.LIVE)
-        csw.write_json(csw.LIVE, {**live, **bypass})
-        with patch.object(csw, "run_child", return_value=0) as call:
-            csw.run_claude(["deepseek", "--", "-p", "hello"])
-        config = next(a for a in call.call_args.args[0] if a.startswith("--mcp-config=")).split("=", 1)[1]
-        self.assertEqual(json.loads(config)["mcpServers"]["chrome"]["env"],
-                         {"CLAUDE_CHROME_PERMISSION_MODE": "skip_all_permission_checks"})
-
-    def test_proxy_providers_load_tool_schemas_upfront_and_claude_clears_it(self):
-        with patch.object(csw, "check_proxy"):
-            csw.switch("codex")
-        env = csw.read_json(csw.LIVE)["env"]
-        self.assertEqual((env["ENABLE_TOOL_SEARCH"], env["CLAUDE_CODE_AUTO_MODE_SERVER"]), ("false", "0"))
-        self.assertEqual(env["CLAUDE_CODE_INLINE_TOOLS"], "0")
-        csw.switch("claude")
-        env = csw.read_json(csw.LIVE)["env"]
-        self.assertEqual((env["ENABLE_TOOL_SEARCH"], env["CLAUDE_CODE_AUTO_MODE_SERVER"]), ("", ""))
-        self.assertEqual(env["CLAUDE_CODE_INLINE_TOOLS"], "")
-
-    def test_delegate_runs_a_bare_edit_only_session_on_the_named_account(self):
-        def answer(result, **extra):
-            def run(command, env, tick=None, stdout=None):
-                stdout.write(json.dumps({"result": result, "modelUsage": {"m": {"outputTokens": 5}}, **extra}).encode())
-                return 0
-            return run
-        with patch.object(csw, "run_child", side_effect=answer("Hecho.\nOK: calc.py")) as call:
-            self.assertEqual(csw.main(["delegate", "deepseek", "--model", "deepseek-v4-pro", "change", "this"]), 0)
-            external = call.call_args.args[0]
-            with patch.object(csw.sys, "stdin", io.StringIO("from stdin\n")):
-                csw.main(["delegate", "claude"])
-            native = call.call_args.args[0]
-        self.assertIn("--bare", external)
-        self.assertEqual(external[external.index("-p") + 1], "change this")
-        self.assertEqual(external[external.index("--tools") + 1], "Read,Edit,Write,Grep,Glob")
-        self.assertEqual(external[external.index("--permission-mode") + 1], "acceptEdits")
-        self.assertFalse(any(a.startswith("--mcp-config") for a in external))  # no browser for an executor
-        self.assertEqual(external[external.index("--model") + 1], "deepseek-v4-pro[1m]")
-        for result, extra, status in (("FAIL: falta el tipo", {}, 1), ("OK: x", {"permission_denials": [{"tool_name": "Edit"}]}, 1),
-                                      ("You've hit your weekly limit · resets 4pm", {"is_error": True}, 3), ("OK: x", {}, 0)):
-            with self.subTest(result=result, extra=extra), patch.object(csw, "run_child", side_effect=answer(result, **extra)):
-                self.assertEqual(csw.main(["delegate", "deepseek", "x"]), status)
-        with patch.object(csw, "run_child", return_value=1):  # nothing on stdout
-            self.assertEqual(csw.main(["delegate", "deepseek", "x"]), 1)
-        self.assertNotIn("--bare", native)  # a subscription login needs OAuth, which --bare never reads
-        self.assertEqual(native[native.index("-p") + 1], "from stdin\n")
-        with patch.object(csw.sys, "stdin", io.StringIO("  ")), self.assertRaisesRegex(ValueError, "Falta la tarea"):
-            csw.main(["delegate", "deepseek"])
-
-    def test_orchestrate_opens_codex_in_persistent_mode_with_the_skills(self):
-        (csw.ROOT / "skills/orquestar").mkdir(parents=True)
-        home = csw.ROOT / "home"
-        home.mkdir()
-        codex = lambda version: patch.object(csw.subprocess, "run", return_value=csw.types.SimpleNamespace(stdout=f"codex-cli {version}\n"))
-        with patch.object(csw.Path, "home", return_value=home), patch.object(csw.shutil, "which", return_value="codex"), \
-                patch.object(csw, "run_child", return_value=0) as call:
-            with codex("0.172.0"), self.assertRaisesRegex(ValueError, "codex update"):
-                csw.main(["orchestrate", "x"])  # it would work at medium effort without saying so
-            with codex("0.178.0"), patch.object(csw.Path, "cwd", return_value=home), self.assertRaisesRegex(ValueError, "carpeta del proyecto"):
-                csw.main(["orchestrate", "x"])
-            call.assert_not_called()
-            self.enterContext(codex("0.177.4"))
-            with patch("builtins.input", return_value=""):  # nobody authorized: nothing starts
-                csw.main(["orchestrate", "una", "web"])
-            call.assert_not_called()
-            labels = [row.split(" ")[0] for row in csw.executors()]
-            self.enterContext(patch("builtins.input", return_value=str(labels.index("deepseek") + 1)))
-            csw.main(["orchestrate", "una", "web"])
-            first = call.call_args.args[0]
-            csw.main(["orchestrate", "--continue"])
-            second = call.call_args.args[0]
-        self.assertTrue(first[-1].startswith("$orquestar una web Autorizo expresamente"))
-        self.assertIn("a ninguna otra: deepseek (DeepSeek, modelo", first[-1])
-        self.assertNotIn("Codex, modelo", first[-1])
-        self.assertIn("model_reasoning_effort=persistent", first)
-        self.assertIn("daybreak=false", first)  # the user may have it on for other models
-        self.assertIn("--approve-for-me", first)
-        self.assertFalse(any("bypass" in a for a in first))
-        self.assertEqual(second[1:3], ["resume", "--last"])
-        self.assertTrue((home / ".agents/skills/orquestar").is_dir())
-        with patch.object(csw.shutil, "which", return_value=None), self.assertRaisesRegex(ValueError, "Codex CLI"):
-            csw.main(["orchestrate"])
-
-    def test_init_registers_the_current_claude_login_once(self):
-        root = csw.ROOT
-        (root / csw.ALIASES["claude"]).unlink()  # a fresh install has no Claude profile
-        csw.write_json(root / ".claude.json", {"oauthAccount": {"emailAddress": "Ana.Lopez@example.invalid"}})
-        csw.write_json(root / ".credentials.json", {"claudeAiOauth": {"refreshToken": "r"}})
-        with patch("builtins.print"):
-            self.assertEqual(csw.main(["init"]), 0)
-        path = root / "settings.json.CLAUDE.ana-lopez.bak"
-        self.assertEqual(csw.provider(csw.read_json(path)), "Claude sub")
-        self.assertEqual(csw.claude_login(), path.name)
-        self.assertEqual(csw.resolve("ana-lopez"), path)
-        self.assertTrue((root / "accounts/claude/ana-lopez").is_dir())
-        before = path.read_bytes()
-        with patch("builtins.print") as output:
-            csw.main(["init"])  # idempotent
-        self.assertIn("Ya configurado", output.call_args.args[0])
-        self.assertEqual(before, path.read_bytes())
-
-    def test_init_without_a_login_only_explains(self):
-        (csw.ROOT / csw.ALIASES["claude"]).unlink()
-        (csw.ROOT / ".credentials.json").unlink()
-        with patch("builtins.print") as output:
-            self.assertEqual(csw.init(), 0)
-        self.assertIn("/login", output.call_args.args[0])
-        self.assertFalse(list(csw.ROOT.glob("settings.json.CLAUDE*")))
-
-    def test_other_providers_get_the_apache_skills_of_the_account(self):
-        skills = csw.ROOT / "skills"
-        synced = skills / "synced" / "org_account-1"
-        for name, text in (("docx", "Apache License"), ("chrome-browser", "All rights reserved"), ("mine", "Apache License")):
-            (synced / name).mkdir(parents=True)
-            (synced / name / "SKILL.md").write_text(name)
-            (synced / name / "LICENSE.txt").write_text(text)
-        (synced / "deep-research").mkdir()  # states no license
-        (skills / "mine").mkdir()  # the user's own skill of that name wins
-        csw.publish_skills(True)
-        csw.publish_skills(True)
-        self.assertEqual(sorted(p.name for p in skills.iterdir()), ["docx", "mine", "synced"])
-        self.assertEqual((skills / "docx/SKILL.md").read_text(), "docx")
-        self.assertFalse((skills / "mine/SKILL.md").exists())
-        csw.publish_skills(False)
-        self.assertEqual(sorted(p.name for p in skills.iterdir()), ["mine", "synced"])
-        self.assertTrue((synced / "docx/SKILL.md").exists())  # only the link went away
-        with patch.object(csw, "run_child", return_value=0) as call:  # csw run: only that session sees them
-            csw.run_claude(["deepseek", "--", "-p", "hello"])
-            external = call.call_args.args[0]
-            csw.run_claude(["claude", "--", "-p", "hello"])
-        plugin = Path(next(a for a in external if a.startswith("--plugin-dir=")).split("=", 1)[1])
-        self.assertEqual(sorted(p.name for p in (plugin / "skills").iterdir()), ["docx", "mine"])  # namespaced: no clash
-        self.assertEqual(csw.load_json(plugin / ".claude-plugin/plugin.json")["name"], "anthropic-skills")
-        self.assertFalse(any(a.startswith("--plugin-dir") for a in call.call_args.args[0]))
-        self.assertEqual(sorted(p.name for p in skills.iterdir()), ["mine", "synced"])
-
-    def test_short_names_resolve_when_unique(self):
-        for name in ("CLAUDE.work", "CLAUDE.home", "GLM.work"):
-            csw.write_json(csw.ROOT / f"settings.json.{name}.bak", self.native)
-            csw.set_name(csw.ROOT / f"settings.json.{name}.bak", name)
-        self.assertEqual(csw.resolve("home").name, "settings.json.CLAUDE.home.bak")
-        self.assertEqual(csw.resolve("glm").name, "settings.json.GLM.work.bak")  # no primary glm profile exists
-        with self.assertRaisesRegex(ValueError, "claude:work.*glm:work"):
-            csw.resolve("work")
-        with self.assertRaisesRegex(ValueError, "No existe"):
-            csw.resolve("settings.json.nothing")
-
-    def test_rename_moves_the_login_with_the_account(self):
-        root = csw.ROOT
-        csw.write_json(root / ".credentials.json", {"claudeAiOauth": {"refreshToken": "main-refresh"}})
-        csw.write_json(root / "settings.json.CLAUDE.work.bak", self.native)
-        (root / "accounts/claude/work").mkdir(parents=True)
-        csw.write_json(root / "accounts/claude/work/.credentials.json", {"claudeAiOauth": {"refreshToken": "work-refresh"}})
-        csw.switch("claude")
-        csw.main(["rename", "claude", "first"])  # the selected primary account
-        self.assertEqual((csw.active(), csw.claude_login()), ("settings.json.CLAUDE.first.bak",) * 2)
-        self.assertEqual(csw.read_json(csw.LIVE)["env"]["CSW_PROFILE"], "claude:first")
-        self.assertEqual(csw.names()["settings.json.CLAUDE.first.bak"], "Claude (first)")
-        csw.main(["rename", "claude:work", "job"])  # a stored one
-        csw.switch("claude:job")
-        self.assertEqual(csw.load_json(root / ".credentials.json")["claudeAiOauth"]["refreshToken"], "work-refresh")
-        csw.switch("first")
-        self.assertEqual(csw.load_json(root / ".credentials.json")["claudeAiOauth"]["refreshToken"], "main-refresh")
-        with self.assertRaisesRegex(ValueError, "Ya existe"):
-            csw.rename_account("claude:job", "first")
-        with self.assertRaisesRegex(ValueError, "Codex y Cursor"):
-            csw.rename_account("codex", "other")
-
-    def test_doctor_reports_only_existing_accounts(self):
-        csw.write_json(csw.ROOT / "settings.json.CLAUDE.work.bak", self.native)
-        csw.set_name(csw.ROOT / "settings.json.CLAUDE.work.bak", "Work")
-        with patch.object(csw, "authenticated", return_value=True), patch.object(csw, "proxy_ready", return_value=False), \
-                patch("builtins.print") as output:
-            self.assertEqual(csw.doctor(), 1)
-        lines = [call.args[0] for call in output.call_args_list]
-        self.assertTrue(any(line.startswith("!!") and "csw login claude:work" in line for line in lines))
-        self.assertEqual(sum(line.startswith("ok") for line in lines), 3)  # deepseek, claude, codex
-        self.assertFalse(any("glm" in line or "cursor" in line for line in lines[:-1]))
-
-    def test_a_user_defined_chrome_server_is_never_replaced_or_removed(self):
-        config = csw.ROOT / ".claude.json"
-        csw.write_json(config, {"mcpServers": {"chrome": {"command": "other"}}})
-        csw.switch("deepseek")
-        csw.switch("claude")
-        self.assertEqual(csw.load_json(config)["mcpServers"], {"chrome": {"command": "other"}})
-
-    def test_roundtrip_keeps_edits_and_correct_provider(self):
-        csw.switch("claude")
-        data = csw.read_json(csw.LIVE)
-        data["theme"] = "edited"
-        data["model"] = "haiku"
-        csw.write_json(csw.LIVE, data)
-        csw.switch("deepseek")
-        self.assertEqual(csw.read_json(csw.LIVE)["theme"], "edited")
-        self.assertEqual(csw.read_json(csw.LIVE)["env"]["ANTHROPIC_AUTH_TOKEN"], "test-deepseek-key")
-        csw.switch("claude")
-        self.assertEqual(csw.read_json(csw.LIVE)["model"], "haiku")
-        self.assertEqual(csw.read_json(csw.LIVE)["env"]["ANTHROPIC_AUTH_TOKEN"], "")
-
-    def test_switch_same_profile_does_not_write(self):
-        csw.switch("deepseek")  # First selection prepares the reloadable settings.
-        before = csw.LIVE.read_bytes()
-        with patch.object(csw, "write_json", side_effect=AssertionError("unexpected write")):
-            csw.switch("deepseek")
-        self.assertEqual(before, csw.LIVE.read_bytes())
-
-    def test_bad_json_never_changes_live_or_slot(self):
-        csw.atomic_write(csw.ROOT / csw.ALIASES["claude"], "{bad json")
-        before = csw.LIVE.read_bytes()
-        with self.assertRaises(ValueError):
-            csw.switch("claude")
-        self.assertEqual(before, csw.LIVE.read_bytes())
-        self.assertEqual(csw.active(), csw.ALIASES["deepseek"])
-
-    def test_missing_proxy_auth_never_changes_live(self):
-        before = csw.LIVE.read_bytes()
-        with patch.object(csw, "authenticated", return_value=False), self.assertRaises(ValueError):
-            csw.switch("codex")
-        self.assertEqual(before, csw.LIVE.read_bytes())
-        self.assertEqual(csw.active(), csw.ALIASES["deepseek"])
-
-    def test_proxy_switch_replaces_token_and_context(self):
-        with patch.object(csw, "authenticated", return_value=True), patch.object(csw, "proxy_ready", return_value=True):
-            csw.switch("codex")
-        env = csw.read_json(csw.LIVE)["env"]
-        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "unused")
-        self.assertEqual(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "272000")
-        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "")
-
-    def test_api_helper_and_cloud_auth_removed_for_native(self):
-        current = copy.deepcopy(self.direct)
-        current["apiKeyHelper"] = "old-helper"
-        current["forceLoginMethod"] = "console"
-        current["env"].update({"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_OAUTH_TOKEN": "old"})
-        data = csw.merge_provider(current, self.native)
-        self.assertNotIn("apiKeyHelper", data)
-        self.assertNotIn("forceLoginMethod", data)
-        self.assertEqual(data["env"], {"SHARED_PATH": "/new/path"})
-
-    def test_private_atomic_files(self):
-        csw.switch("claude")
-        for path in (csw.LIVE, csw.ACTIVE, csw.ROOT / csw.ALIASES["deepseek"]):
-            if os.name != "nt":  # POSIX modes only; Windows relies on the profile ACL
-                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(list(csw.ROOT.glob(".csw-*")), [])
-
-    def test_rejects_paths_symlinks_and_bad_indices(self):
-        for value in ("../elsewhere", "/tmp/profile", "settings.json.bad/name", "0", "999"):
-            with self.assertRaises(ValueError):
-                csw.resolve(value)
-        path = csw.ROOT / "settings.json.link"
-        path.symlink_to(csw.LIVE)
-        with self.assertRaises(ValueError):
-            csw.resolve(path.name)
-
-    def test_primary_codex_short_name_is_a_working_account_alias(self):
-        profile = csw.resolve("codex")
-        csw.set_name(profile, "demoacc")
-        self.assertEqual(csw.names()[profile.name], "Codex (demoacc)")
-        self.assertEqual(csw.profile_label(profile), "codex:demoacc")
-        self.assertEqual(csw.resolve("codex:demoacc"), profile)
-        self.assertEqual(csw.resolve("codex"), profile)
-        with patch("builtins.print") as output:
-            csw.show_list()
-        self.assertIn("codex:demoacc", "\n".join(call.args[0] for call in output.call_args_list))
-
-    def test_save_does_not_overwrite(self):
-        before = csw.LIVE.read_bytes()
-        with self.assertRaises(ValueError):
-            csw.main(["save", "DS.bak"])
-        self.assertEqual(before, csw.LIVE.read_bytes())
-        csw.main(["save", "custom", "Custom"])
-        self.assertIn("settings.json.custom", csw.profiles())
-        self.assertEqual(csw.active(), "settings.json.custom")
-
-    def test_archive_listing_does_not_change_indices(self):
-        csw.write_json(csw.ROOT / "settings.json.old", self.native)
-        before = csw.profiles()
-        self.assertNotIn("settings.json.old", before)
-        self.assertIn("settings.json.old", csw.profiles(True))
-        self.assertEqual(csw.resolve("1").name, before[0])
-
-    def test_extra_accounts_have_separate_ports_and_credentials(self):
-        before = csw.LIVE.read_bytes()
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("codex", "work")
-            csw.add_account("codex", "personal")
-        first = csw.read_json(csw.resolve("codex:work"))
-        second = csw.read_json(csw.resolve("codex:personal"))
-        self.assertNotEqual(first["env"]["ANTHROPIC_BASE_URL"], second["env"]["ANTHROPIC_BASE_URL"])
-        _, env, unit = csw.proxy_context(first)
-        self.assertTrue(Path(env["CCP_CONFIG_DIR"]).as_posix().endswith("accounts/codex-work"))
-        self.assertEqual(unit, "claude-code-proxy@codex-work.service")
-        self.assertEqual(before, csw.LIVE.read_bytes())
-        if os.name != "nt":  # POSIX modes only; Windows relies on the profile ACL
-            self.assertEqual((csw.CONFIG_ROOT / "accounts/codex-work").stat().st_mode & 0o777, 0o700)
-        self.assertIn(csw.resolve("codex:work").name, csw.profiles())
-
-    def test_account_relogin_selects_own_store(self):
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("codex", "work")
-        with patch.object(csw.subprocess, "call", return_value=0) as call, patch.object(csw.subprocess, "run") as run:
-            csw.login("codex:work")
-        self.assertEqual(call.call_args.args[0], ["claude-code-proxy", "codex", "auth", "device"])
-        self.assertTrue(Path(call.call_args.kwargs["env"]["CCP_CONFIG_DIR"]).as_posix().endswith("accounts/codex-work"))
-        self.assertIn("claude-code-proxy@codex-work.service", run.call_args.args[0])
-
-    def test_codex_browser_login_requires_explicit_option(self):
-        with patch.object(csw.subprocess, "call", return_value=0) as call, patch.object(csw.subprocess, "run"):
-            csw.login("codex", browser=True)
-        self.assertEqual(call.call_args.args[0], ["claude-code-proxy", "codex", "auth", "login"])
-
-    def test_add_codex_defaults_to_device_login(self):
-        with patch.object(csw, "login", return_value=0) as login:
-            csw.add_account("codex", "device_default")
-        login.assert_called_once_with("codex:device_default", device=None, browser=False)
-
-    def test_cli_codex_login_defaults_to_device_and_browser_is_opt_in(self):
-        with patch.object(csw, "login", return_value=0) as login:
-            csw.main(["login", "codex"])
-            csw.main(["login", "codex", "--browser"])
-        self.assertEqual(login.call_args_list[0].args, ("codex",))
-        self.assertEqual(login.call_args_list[0].kwargs, {"device": False, "browser": False})
-        self.assertEqual(login.call_args_list[1].kwargs, {"device": False, "browser": True})
-
-    def test_extra_account_switch_starts_only_its_service(self):
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("codex", "work")
-        csw.write_json(csw.model_cache(csw.resolve("codex:work")), csw.read_json(csw.model_cache(csw.resolve("codex"))))
-        with patch.object(csw, "authenticated", return_value=True), patch.object(csw, "proxy_ready", side_effect=[False, True]), patch.object(csw.subprocess, "run") as run:
-            csw.switch("codex:work")
-        self.assertEqual(run.call_args.args[0], ["systemctl", "--user", "start", "claude-code-proxy@codex-work.service"])
-
-    def test_account_selection_ignores_inherited_cursor_token(self):
-        with patch.dict(os.environ, {"CCP_CURSOR_AUTH_TOKEN": "wrong-account", "CURSOR_AUTH_TOKEN": "wrong"}):
-            _, env, _ = csw.proxy_context(self.proxy)
-        self.assertNotIn("CCP_CURSOR_AUTH_TOKEN", env)
-        self.assertNotIn("CURSOR_AUTH_TOKEN", env)
-
-    def test_native_login_does_not_switch_profile_or_inherit_api_auth(self):
-        before = csw.LIVE.read_bytes()
-        with patch.dict(os.environ, {"ANTHROPIC_AUTH_TOKEN": "wrong", "ANTHROPIC_BASE_URL": "https://example.invalid"}), patch.object(csw.subprocess, "call", return_value=0) as call:
-            self.assertEqual(csw.main(["login", "claude"]), 0)
-        self.assertEqual(call.call_args.args[0], [csw.CLAUDE_BIN, "--setting-sources", "", "auth", "login", "--claudeai"])
-        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", call.call_args.kwargs["env"])
-        self.assertEqual(before, csw.LIVE.read_bytes())
-
-    def test_native_accounts_never_share_credentials_or_oauth_metadata(self):
-        csw.write_json(csw.ROOT / ".credentials.json", {"claudeAiOauth": {"accessToken": "main-only"}})
-        (csw.ROOT / "skills").mkdir()
-        (csw.ROOT / "workflows").mkdir()
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("claude", "max2")
-            csw.add_account("claude", "max3")
-        first = csw.resolve("claude:max2")
-        second = csw.resolve("claude:max3")
-        env1 = csw.native_environment(first)
-        env2 = csw.native_environment(second)
-        self.assertNotEqual(env1["CLAUDE_CONFIG_DIR"], env2["CLAUDE_CONFIG_DIR"])
-        directory = Path(env1["CLAUDE_CONFIG_DIR"])
-        self.assertFalse((directory / ".credentials.json").exists())
-        self.assertEqual((directory / "skills").resolve(), csw.ROOT / "skills")
-        self.assertEqual((directory / "workflows").resolve(), csw.ROOT / "workflows")
-        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", csw.read_json(directory / "settings.json")["env"])
-        self.assertEqual(csw.native_environment(csw.resolve("claude")).get("CLAUDE_CONFIG_DIR"), str(csw.ROOT))
-
-    def test_add_api_account_stores_only_the_new_key_privately(self):
-        with patch.object(csw.getpass, "getpass", return_value="new-key"):
-            csw.add_account("deepseek", "second")
-        profile = csw.resolve("deepseek:second")
-        self.assertEqual(csw.read_json(profile)["env"]["ANTHROPIC_AUTH_TOKEN"], "new-key")
-        if os.name != "nt":  # POSIX modes only; Windows relies on the profile ACL
-            self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(csw.read_json(csw.LIVE)["env"]["ANTHROPIC_AUTH_TOKEN"], "test-deepseek-key")
-
-    def test_empty_api_key_creates_nothing(self):
-        with patch.object(csw.getpass, "getpass", return_value=""), self.assertRaises(ValueError):
-            csw.add_account("deepseek", "empty")
-        self.assertFalse((csw.ROOT / "settings.json.DEEPSEEK.empty.bak").exists())
-
-    def test_add_orcarouter_account_targets_anthropic_endpoint_privately(self):
-        with patch.object(csw.getpass, "getpass", return_value="orca-test-key"):
-            csw.add_account("orcarouter", "principal")
-        profile = csw.resolve("orcarouter:principal")
-        data = csw.read_json(profile)
-        self.assertEqual(csw.provider(data), "OrcaRouter")
-        self.assertEqual(data["env"]["ANTHROPIC_AUTH_TOKEN"], "orca-test-key")
-        self.assertEqual(csw.effective_model(data), "orcarouter/auto")
-        self.assertEqual(csw.normalize_model("orcarouter/auto", data), "orcarouter/auto")
-        listing = io.BytesIO(json.dumps({"data": [{"id": "anthropic/claude-sonnet-5"}, {"id": "orcarouter/auto"}],
-                                         "has_more": False}).encode())
-        with patch.object(csw.urllib.request, "urlopen", return_value=listing):
-            models = [row["model"] for row in csw.model_catalog(profile, data)["models"]]
-        self.assertEqual(models, ["orcarouter/auto", "anthropic/claude-sonnet-5"])
-        if os.name != "nt":  # POSIX modes only; Windows relies on the profile ACL
-            self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(csw.read_json(csw.LIVE)["env"]["ANTHROPIC_AUTH_TOKEN"], "test-deepseek-key")
-
-    def test_add_accounts_on_fresh_install_uses_builtin_templates(self):
-        for filename in set(csw.ALIASES.values()):
-            (csw.ROOT / filename).unlink(missing_ok=True)
-        for backend, url, model in (("glm", "https://api.z.ai/api/anthropic", "glm-5.3"),
-                                    ("deepseek", "https://api.deepseek.com/anthropic", "deepseek-v4-pro")):
-            with patch.object(csw.getpass, "getpass", return_value=f"fresh-{backend}-key"):
-                csw.add_account(backend, "fresh")
-            data = csw.read_json(csw.resolve(f"{backend}:fresh"))
-            self.assertEqual(data["env"]["ANTHROPIC_BASE_URL"], url)
-            self.assertEqual(data["env"]["ANTHROPIC_AUTH_TOKEN"], f"fresh-{backend}-key")
-            self.assertEqual(csw.effective_model(data), model)
-            self.assertEqual(csw.provider(data), "GLM" if backend == "glm" else "DeepSeek")
-        base = csw.account_seed("codex")
-        self.assertEqual(base["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18765")
-        self.assertEqual(base["env"]["ANTHROPIC_AUTH_TOKEN"], "unused")
-        self.assertEqual(csw.provider(base), "Codex")
-
-    def test_orcarouter_context_windows_tag_and_limits(self):
-        with patch.object(csw.getpass, "getpass", return_value="orca-test-key"):
-            csw.add_account("orcarouter", "principal")
-        profile = csw.resolve("orcarouter:principal")
-        data = csw.read_json(profile)
-        listing = io.BytesIO(json.dumps({"data": [
-            {"id": "orcarouter/auto"},
-            {"id": "orca/orcacyber-glm-5.3-flash", "context_length": 1048576,
-             "name": "OrcaCyber: GLM 5.3 Flash Abliterated / Uncensored"},
-            {"id": "grok/grok-4.5", "context_length": 500000},
-            {"id": "orcarouter/pod"}], "has_more": False}).encode())
-        with patch.object(csw.urllib.request, "urlopen", return_value=listing) as fetch:
-            catalog = csw.model_catalog(profile, data)
-        self.assertNotIn("Anthropic-version", fetch.call_args[0][0].headers)
-        labels = {row["model"]: row["label"] for row in catalog["models"]}
-        self.assertEqual(labels["orca/orcacyber-glm-5.3-flash"], "OrcaCyber: GLM 5.3 Flash Abliterated / Uncensored")
-        self.assertEqual(labels["orcarouter/pod"], "orcarouter/pod")  # no display_name: the id
-        self.assertEqual(csw.documented_context("orca/orcacyber-glm-5.3-flash", data), 1048576)
-        self.assertIsNone(csw.documented_context("orcarouter/pod", data))
-        self.assertEqual(csw.preferred_context_model("orca/orcacyber-glm-5.3-flash", data),
-                         "orca/orcacyber-glm-5.3-flash[1m]")
-        self.assertEqual(csw.preferred_context_model("grok/grok-4.5", data), "grok/grok-4.5")
-        self.assertEqual(csw.context_label("orca/orcacyber-glm-5.3-flash", data), "1M")
-        self.assertEqual(csw.context_label("grok/grok-4.5", data), "500K")
-        target = {"env": {"ANTHROPIC_BASE_URL": "https://api.orcarouter.ai",
-                          "ANTHROPIC_MODEL": "orca/orcacyber-glm-5.3-flash"}}
-        csw.prefer_supported_context(target)
-        self.assertEqual(target["env"]["ANTHROPIC_MODEL"], "orca/orcacyber-glm-5.3-flash[1m]")
-        self.assertEqual(target["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "786432")
-        self.assertNotIn("CLAUDE_CODE_MAX_CONTEXT_TOKENS", target["env"])
-        small = {"env": {"ANTHROPIC_BASE_URL": "https://api.orcarouter.ai",
-                         "ANTHROPIC_MODEL": "grok/grok-4.5"}}
-        csw.prefer_supported_context(small)
-        self.assertEqual(small["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "500000")
-        self.assertEqual(small["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "375000")
-
-    def test_run_native_account_uses_isolated_root_and_snapshot(self):
-        before = csw.LIVE.read_bytes()
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("claude", "max2")
-        seen = {}
-        def launch(command, env, tick=None):
-            self.assertEqual(command[0], csw.CLAUDE_BIN)
-            self.assertTrue(Path(env["CLAUDE_CONFIG_DIR"]).as_posix().endswith("accounts/claude/max2"))
-            self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
-            seen["snapshot"] = Path(command[command.index("--settings") + 1])
-            data = csw.read_json(seen["snapshot"])
-            self.assertEqual(data["env"]["ANTHROPIC_AUTH_TOKEN"], "")
-            self.assertEqual(data["env"]["ANTHROPIC_API_KEY"], "")
-            self.assertEqual(data["env"]["ANTHROPIC_BASE_URL"], "https://api.anthropic.com")
-            self.assertNotIn("hooks", data)
-            self.assertEqual(data["env"]["CSW_SHARED_DISABLED"], "1")  # also for sessions it opens in the background
-            self.assertEqual(command[command.index("--setting-sources") + 1], "user,project,local")
-            return 0
-        with patch.object(csw, "run_child", side_effect=launch):
-            self.assertEqual(csw.run_claude(["claude:max2", "--", "-p", "test"]), 0)
-        self.assertEqual(before, csw.LIVE.read_bytes())
-        self.assertTrue(seen["snapshot"].exists())  # background sessions relaunch with it
-
-    def test_a_renewed_catalog_reaches_sessions_created_before_it(self):
-        directory = csw.ROOT / "run-settings"
-        directory.mkdir()
-        old = {"replaceBuiltInOptions": True, "options": [{"model": "gpt-5.6-sol"}]}
-        csw.write_json(directory / "session-codex.json", {**self.proxy, "modelPicker": old})
-        csw.write_json(directory / "session-other.json", {**self.direct, "modelPicker": old})
-        csw.write_json(directory / "session-claude.json", {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}, "modelPicker": {"options": []}})
-        others = [(directory / name).read_bytes() for name in ("session-other.json", "session-claude.json")]
-        catalog = {"source": "x", "fetched_at": 0, "models": [{"model": m, "label": m} for m in ("gpt-new", "gpt-5.6-sol")]}
-        with patch.object(csw, "fetch_model_catalog", return_value=catalog):
-            csw.model_catalog(csw.resolve("codex"), self.proxy, refresh=True)
-        data = csw.read_json(directory / "session-codex.json")
-        self.assertEqual([o["model"] for o in data["modelPicker"]["options"]], ["gpt-new", "gpt-5.6-sol"])
-        self.assertEqual((data["env"], data["model"]), (self.proxy["env"], self.proxy["model"]))  # nothing else moves
-        self.assertEqual(others, [(directory / name).read_bytes() for name in ("session-other.json", "session-claude.json")])
-
-    def test_old_run_snapshots_are_pruned_unless_a_background_session_uses_them(self):
-        directory = csw.ROOT / "run-settings"
-        directory.mkdir()
-        for name in ("session-old.json", "session-used.json", "session-new.json"):
-            csw.write_json(directory / name, {"env": {}})
-        for name in ("session-old.json", "session-used.json"):
-            os.utime(directory / name, (0, 0))
-        (csw.ROOT / "jobs/abc").mkdir(parents=True)
-        csw.write_json(csw.ROOT / "jobs/abc/state.json", {"respawnFlags": ["--settings", str(directory / "session-used.json")]})
-        csw.prune_run_settings(directory)
-        self.assertEqual(sorted(p.name for p in directory.iterdir()), ["session-new.json", "session-used.json"])
-
-    def test_run_selected_native_account_and_literal_prompt(self):
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("claude", "max2")
-        csw.write_json(csw.ROOT / "accounts/claude/max2/.credentials.json", {"claudeAiOauth": {"refreshToken": "max2-refresh"}})
-        csw.switch("claude:max2")
-        with patch.object(csw, "run_child", return_value=0) as call:
-            csw.run_claude(["--", "hello world"])
-        self.assertEqual(call.call_args.args[0][-1], "hello world")
-        self.assertEqual(call.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(csw.ROOT))  # the selected account's login is ROOT's
-
-    def test_run_default_model_choice_stays_out_of_shared_settings(self):
-        csw.switch("claude")
-        before = csw.read_json(csw.LIVE).get("model")
-        profile = csw.resolve("codex")
-
-        def set_live_model(model):
-            live = csw.read_json(csw.LIVE)
-            live["model"] = model
-            csw.write_json(csw.LIVE, live)
-
-        def launch(command, env, tick=None):
-            set_live_model("gpt-6.2-astra")  # Claude saving "/model … set as default"
-            tick()
-            self.assertEqual(csw.read_json(csw.LIVE).get("model"), before)
-            set_live_model("sonnet")  # another native session's own default stays
-            tick()
-            self.assertEqual(csw.read_json(csw.LIVE)["model"], "sonnet")
-            return 0
-
-        with patch.object(csw, "check_proxy"), patch.object(csw, "configure_model_picker"), \
-                patch.object(csw, "run_child", side_effect=launch):
-            self.assertEqual(csw.run_claude(["codex", "--", "-p", "test"]), 0)
-        self.assertEqual(csw.read_json(profile)["model"], "gpt-6.2-astra")
-
-    def test_run_child_waits_for_claude_and_ticks(self):
-        ticks = []
-        code = csw.run_child([sys.executable, "-c", "import time; time.sleep(1.5); raise SystemExit(3)"],
-                             env=os.environ.copy(), tick=lambda: ticks.append(1))
-        self.assertEqual(code, 3)
-        self.assertGreaterEqual(len(ticks), 2)  # while running and once at exit
-
-    def test_run_auth_login_ignores_selected_api_credentials(self):
-        with patch.object(csw.subprocess, "call", return_value=0) as call:
-            csw.run_claude(["--", "auth", "login"])
-        self.assertEqual(call.call_args.args[0], [csw.CLAUDE_BIN, "--setting-sources", "", "auth", "login"])
-        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", call.call_args.kwargs["env"])
-
-    def test_effective_model_respects_environment_priority_and_aliases(self):
-        self.assertEqual(csw.effective_model(self.direct), "deepseek-v4-pro")
-        data = {"model": "sonnet", "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.3-flash"}}
-        self.assertEqual(csw.effective_model(data), "glm-5.3-flash")
-
-    def test_model_selection_updates_only_the_requested_profile(self):
-        catalog = {"models": [{"model": "gpt-6-astra", "label": "Astra"}]}
-        before = csw.LIVE.read_bytes()
-        with patch.object(csw, "model_catalog", return_value=catalog):
-            csw.select_model("codex", "gpt-6-astra")
-        self.assertEqual(csw.LIVE.read_bytes(), before)
-        target = csw.read_json(csw.resolve("codex"))
-        self.assertEqual(target["model"], "gpt-6-astra")
-        self.assertEqual(target["env"]["ANTHROPIC_MODEL"], "gpt-6-astra")
-
-    def test_active_model_selection_updates_both_files_and_keeps_shared_settings(self):
-        catalog = {"models": [{"model": "deepseek-flash", "label": "Flash"}]}
-        with patch.object(csw, "model_catalog", return_value=catalog):
-            csw.select_model("deepseek", "deepseek-flash")
-        self.assertEqual(csw.read_json(csw.LIVE)["model"], "deepseek-flash[1m]")
-        self.assertEqual(csw.read_json(csw.LIVE), csw.read_json(csw.resolve("deepseek")))
-        self.assertEqual(csw.read_json(csw.LIVE)["hooks"], self.direct["hooks"])
-
-    def test_unknown_model_does_not_change_configuration(self):
-        before = csw.LIVE.read_bytes()
-        with patch.object(csw, "model_catalog", return_value={"models": []}), self.assertRaises(ValueError):
-            csw.select_model("deepseek", "deepseek-unknown")
-        self.assertEqual(csw.LIVE.read_bytes(), before)
-
-    def test_cursor_ids_stay_on_cursor_even_for_gpt_models(self):
-        target = copy.deepcopy(self.proxy)
-        target["env"]["ANTHROPIC_MODEL"] = "cursor:composer-2.5"
-        self.assertEqual(csw.normalize_model("gpt-5.6-sol-high", target), "cursor:gpt-5.6-sol-high")
-        self.assertEqual(csw.normalize_model("cursor-ask:composer-2.5", target), "cursor-ask:composer-2.5")
-        with self.assertRaises(ValueError):
-            csw.normalize_model("cursor:composer-2.5", self.proxy)
-
-    def test_picker_uses_ids_and_provider_labels(self):
-        target = copy.deepcopy(self.proxy)
-        catalog = {"models": [{"model": "gpt-6-astra", "label": "Astra"}]}
-        with patch.object(csw, "model_catalog", return_value=catalog):
-            csw.configure_model_picker(target, csw.resolve("codex"))
-        self.assertTrue(target["modelPicker"]["replaceBuiltInOptions"])
-        self.assertEqual(target["modelPicker"]["options"][0], {"model": "gpt-6-astra", "label": "Codex · Astra", "description": "gpt-6-astra · contexto 272K"})
-
-    def test_codex_picker_mirrors_codex_cli_catalog_without_the_proxy(self):
-        csw.write_json(csw.CODEX_NATIVE_CATALOG, {"models": [
-            {"slug": "gpt-daybreak-blue-latest", "display_name": "Daybreak Blue", "visibility": "list", "supported_in_api": True, "priority": 12},
-            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "supported_in_api": True, "priority": 1},
-            {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide", "supported_in_api": True, "priority": 4},
-            {"slug": "gpt-no-api", "visibility": "list", "supported_in_api": False, "priority": 2},
-            {"slug": "codex-auto-review", "visibility": "list", "supported_in_api": True, "priority": 3},
-            {"slug": "gpt-6.1-terra", "display_name": "GPT-6.1 Terra", "visibility": "list", "supported_in_api": True, "priority": 3},
-        ]})
-        with patch.object(csw.subprocess, "run", side_effect=AssertionError("proxy not needed")):
-            catalog = csw.fetch_model_catalog(csw.resolve("codex"), self.proxy)
-        self.assertEqual([(r["model"], r["label"]) for r in catalog["models"]],
-                         [("gpt-6.2-sol", "GPT-6.2-Sol"), ("gpt-6.1-terra", "GPT-6.1 Terra"),
-                          ("gpt-daybreak-blue-latest", "Daybreak Blue")])
-
-    def test_catalog_cache_is_per_account_and_refreshes_explicitly(self):
-        path = csw.resolve("codex")
-        csw.model_cache(path).unlink()
-        catalog = {"source": "test", "models": [{"model": "gpt-6-astra", "label": "Astra"}], "fetched_at": int(csw.time.time())}
-        with patch.object(csw, "fetch_model_catalog", return_value=catalog) as fetch:
-            csw.model_catalog(path, self.proxy)
-            csw.model_catalog(path, self.proxy)
-            self.assertEqual(fetch.call_count, 1)
-            csw.model_catalog(path, self.proxy, refresh=True)
-            self.assertEqual(fetch.call_count, 2)
-        if os.name != "nt":  # POSIX modes only; Windows relies on the profile ACL
-            self.assertEqual(csw.model_cache(path).stat().st_mode & 0o777, 0o600)
-
-    def test_cursor_catalog_uses_only_access_token_in_child_environment(self):
-        target = copy.deepcopy(self.proxy)
-        target["env"]["ANTHROPIC_MODEL"] = "cursor:composer-2.5"
-        directory = csw.CONFIG_ROOT / "cursor"
-        directory.mkdir(parents=True)
-        csw.write_json(directory / "auth.json", {"accessToken": "fake-access", "refreshToken": "do-not-share"})
-        result = csw.subprocess.CompletedProcess([], 0, stdout="Available models\n\ngpt-5.6-sol-high - Sol\ncomposer-2.5 - Composer\n", stderr="")
-        with patch.object(csw, "authenticated", return_value=True), patch.object(csw.subprocess, "run", return_value=result) as run:
-            catalog = csw.fetch_model_catalog(csw.ROOT / "settings.json.CURSOR.bak", target)
-        self.assertEqual([m["model"] for m in catalog["models"]], ["cursor:gpt-5.6-sol-high", "cursor:composer-2.5"])
-        self.assertEqual(run.call_args.kwargs["env"]["CURSOR_AUTH_TOKEN"], "fake-access")
-        self.assertNotIn("fake-access", str(run.call_args.args))
-        self.assertNotIn("do-not-share", str(run.call_args))
-
-    def test_statusline_uses_session_id_instead_of_generic_display_name(self):
-        env = {"CSW_PROFILE": "cursor:work", "CSW_PROVIDER": "Cursor", "ANTHROPIC_BASE_URL": "http://127.0.0.1:18766"}
-        line = csw.status_model({"model": {"id": "cursor:gpt-5.6-sol-high", "display_name": "Sonnet"}}, env)
-        self.assertEqual(line, "Cursor · cursor:work · cursor:gpt-5.6-sol-high")
-        self.assertIn("Codex", csw.status_model({"model": {"id": "gpt-5.6-sol"}}, env))
-        self.assertIn("variable", csw.status_model({"model": {"id": "cursor:auto"}}, env))
-
-    def test_statusline_resolves_direct_provider_alias(self):
-        env = {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic", "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash", "CSW_PROFILE": "deepseek"}
-        self.assertEqual(csw.status_model({"model": {"id": "sonnet"}}, env), "DeepSeek · deepseek · deepseek-flash")
-
-    def test_remove_selected_profile_is_blocked(self):
-        with self.assertRaises(ValueError):
-            csw.remove_account("deepseek")
-        self.assertTrue(csw.resolve("deepseek").exists())
-        self.assertFalse((csw.ROOT / "removed-accounts").exists())
-
-    def test_remove_running_account_is_blocked_by_shared_lock(self):
-        with csw.account_lock(csw.resolve("codex")), self.assertRaises(ValueError):
-            csw.remove_account("codex")
-        self.assertTrue(csw.resolve("codex").exists())
-
-    def test_remove_legacy_session_is_blocked(self):
-        with patch.object(csw, "legacy_session_running", return_value=True), self.assertRaises(ValueError):
-            csw.remove_account("codex")
-        self.assertTrue(csw.resolve("codex").exists())
-
-    def test_remove_and_restore_api_profile_is_private_and_reversible(self):
-        with patch.object(csw.getpass, "getpass", return_value="extra-key"):
-            csw.add_account("deepseek", "extra")
-        profile = csw.resolve("deepseek:extra")
-        original = profile.read_bytes()
-        selected = csw.active()
-        csw.remove_account("deepseek:extra")
-        self.assertFalse(profile.exists())
-        self.assertNotIn(profile.name, csw.names())
-        archive = next((csw.ROOT / "removed-accounts").iterdir())
-        if os.name != "nt":  # POSIX modes only; Windows relies on the profile ACL
-            self.assertEqual(archive.stat().st_mode & 0o777, 0o700)
-        self.assertEqual((archive / "profile.json").read_bytes(), original)
-        csw.restore_account(archive.name)
-        self.assertEqual(profile.read_bytes(), original)
-        self.assertEqual(csw.active(), selected)
-
-    def test_remove_extra_native_account_preserves_shared_customizations(self):
-        (csw.ROOT / "skills").mkdir()
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("claude", "extra")
-        directory, _ = csw.account_directory(csw.resolve("claude:extra"))
-        csw.write_json(directory / ".credentials.json", {"token": "fake"})
-        csw.remove_account("claude:extra")
-        self.assertFalse(directory.exists())
-        self.assertTrue((csw.ROOT / "skills").is_dir())
-        archive = next((csw.ROOT / "removed-accounts").iterdir())
-        self.assertEqual(csw.read_json(archive / "account/.credentials.json"), {"token": "fake"})
-
-    def test_remove_proxy_account_disables_only_its_unit(self):
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("codex", "extra")
-        with patch.object(csw.subprocess, "run", return_value=csw.subprocess.CompletedProcess([], 0)) as run:
-            csw.remove_account("codex:extra")
-        self.assertEqual(run.call_args.args[0], ["systemctl", "--user", "disable", "--now", "claude-code-proxy@codex-extra.service"])
-        self.assertTrue(csw.resolve("codex").exists())
-
-    def test_remove_main_proxy_profile_keeps_shared_login_and_service(self):
-        directory = csw.CONFIG_ROOT / "codex"
-        directory.mkdir(parents=True)
-        csw.write_json(directory / "auth.json", {"access": "fake"})
-        with patch.object(csw.subprocess, "run") as run:
-            csw.remove_account("codex")
-        run.assert_not_called()
-        self.assertTrue((directory / "auth.json").exists())
-
-    def test_remove_failure_restores_profile(self):
-        write = csw.atomic_write
-        def fail_names(path, text):
-            if path == csw.NAMES:
-                raise OSError("test write failure")
-            return write(path, text)
-        original = csw.resolve("codex").read_bytes()
-        with patch.object(csw, "atomic_write", side_effect=fail_names), self.assertRaises(OSError):
-            csw.remove_account("codex")
-        self.assertEqual(csw.resolve("codex").read_bytes(), original)
-
-    def test_restore_rejects_paths_and_existing_profiles(self):
-        for identifier in ("../outside", "..", "/tmp/something"):
-            with self.assertRaises(ValueError):
-                csw.restore_account(identifier)
-        csw.remove_account("codex")
-        archive = next((csw.ROOT / "removed-accounts").iterdir())
-        csw.write_json(csw.ROOT / csw.ALIASES["codex"], self.proxy)
-        with self.assertRaises(ValueError):
-            csw.restore_account(archive.name)
-
-    def test_removal_archives_catalog_and_restore_recovers_it(self):
-        path = csw.resolve("codex")
-        csw.model_cache(path).parent.mkdir(exist_ok=True)
-        catalog = {"source": "test", "models": [{"model": "gpt-6-astra", "label": "Astra"}]}
-        csw.write_json(csw.model_cache(path), catalog)
-        csw.remove_account("codex")
-        self.assertFalse(csw.model_cache(path).exists())
-        archive = next((csw.ROOT / "removed-accounts").iterdir())
-        csw.restore_account(archive.name)
-        self.assertEqual(csw.read_json(csw.model_cache(path)), catalog)
-        self.assertEqual(csw.profile_label(path), "codex")
-
-    def test_codex_catalog_prioritizes_current_models_and_labels_blue(self):
-        result = csw.subprocess.CompletedProcess([], 0, stdout="codex: gpt-5.2, gpt-daybreak-blue-latest, gpt-6-astra\n", stderr="")
-        with patch.object(csw.subprocess, "run", return_value=result):
-            catalog = csw.fetch_model_catalog(csw.resolve("codex"), self.proxy)
-        self.assertEqual([row["model"] for row in catalog["models"]], ["gpt-6-astra", "gpt-daybreak-blue-latest", "gpt-5.2"])
-        self.assertIn("Daybreak Blue", catalog["models"][1]["label"])
-
-    def test_launch_overlay_restores_user_scope_without_duplicating_shared_settings(self):
-        overlay = csw.launch_overlay(self.proxy, self.direct)
-        self.assertNotIn("hooks", overlay)
-        self.assertNotIn("permissions", overlay)
-        self.assertNotIn("enabledPlugins", overlay)
-        self.assertNotIn("SHARED_PATH", overlay["env"])
-        self.assertEqual(overlay["env"]["ANTHROPIC_AUTH_TOKEN"], "unused")
-        self.assertEqual(overlay["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18765")
-        self.assertEqual(overlay["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "")
-
-    def test_launch_overlay_masks_native_credentials_and_resets_external_key_helper(self):
-        inherited = copy.deepcopy(self.direct)
-        inherited["apiKeyHelper"] = "previous-provider-helper"
-        overlay = csw.launch_overlay(self.native, inherited)
-        self.assertEqual(overlay["env"]["ANTHROPIC_API_KEY"], "")
-        self.assertEqual(overlay["env"]["ANTHROPIC_AUTH_TOKEN"], "")
-        self.assertEqual(overlay["env"]["ANTHROPIC_BASE_URL"], "https://api.anthropic.com")
-        self.assertEqual(overlay["apiKeyHelper"], "")
-        self.assertEqual(overlay["model"], "opus")
-
-    def test_existing_native_account_receives_missing_workflow_link_without_replacing_local_files(self):
-        with patch.object(csw, "login", return_value=0):
-            csw.add_account("claude", "existing")
-        directory, _ = csw.account_directory(csw.resolve("claude:existing"))
-        (csw.ROOT / "workflows").mkdir()
-        (directory / "rules").mkdir()
-        local_rules = directory / "rules/local.md"
-        local_rules.write_text("keep local rule")
-        csw.native_environment(csw.resolve("claude:existing"))
-        self.assertEqual((directory / "workflows").resolve(), csw.ROOT / "workflows")
-        self.assertEqual(local_rules.read_text(), "keep local rule")
-
-    def test_mcp_administration_loads_user_scope_without_needing_provider_login(self):
-        with patch.object(csw, "check_proxy", side_effect=AssertionError("unnecessary provider login")), patch.object(csw, "configure_model_picker", side_effect=AssertionError("unnecessary catalog fetch")), patch.object(csw, "run_child", return_value=0) as call:
-            self.assertEqual(csw.run_claude(["codex", "--", "mcp", "list"]), 0)
-        self.assertEqual(call.call_args.args[0][1:3], ["--setting-sources", "user,project,local"])
-        self.assertEqual(call.call_args.args[0][-2:], ["mcp", "list"])
-
-    def test_extra_settings_do_not_discard_provider_isolation(self):
-        seen = {}
-        def launch(command, env, tick=None):
-            self.assertEqual(command.count("--settings"), 1)
-            data = csw.read_json(Path(command[command.index("--settings") + 1]))
-            seen.update(data)
-            return 0
-        with patch.object(csw, "run_child", side_effect=launch):
-            csw.run_claude(["claude", "--", "--settings", '{"disableAllHooks":true,"env":{"EXTRA_TEST":"yes"}}', '-p', 'test'])
-        self.assertTrue(seen["disableAllHooks"])
-        self.assertEqual(seen["env"]["ANTHROPIC_AUTH_TOKEN"], "")
-        self.assertEqual(seen["env"]["ANTHROPIC_BASE_URL"], "https://api.anthropic.com")
-        self.assertEqual(seen["env"]["EXTRA_TEST"], "yes")
-
-    def test_extra_settings_file_and_last_option_are_respected(self):
-        file = csw.ROOT / "extra.json"
-        csw.write_json(file, {"theme": "light"})
-        forwarded, extra = csw.extract_extra_settings(["--settings", str(file), "-p", "text"])
-        self.assertEqual(extra, {"theme": "light"})
-        self.assertEqual(forwarded, ["-p", "text"])
-        forwarded, extra = csw.extract_extra_settings(["--settings", str(file), '--settings={"theme":"dark"}'])
-        self.assertEqual(extra, {"theme": "dark"})
-        self.assertEqual(forwarded, [])
-
-    def test_context_preference_tags_supported_models_only(self):
-        self.assertEqual(csw.normalize_model("deepseek-flash", self.direct), "deepseek-flash[1m]")
-        self.assertEqual(csw.normalize_model("opus", self.native), "opus[1m]")
-        self.assertEqual(csw.normalize_model("haiku", self.native), "haiku")
-        self.assertEqual(csw.documented_context("haiku", self.native), 200000)
-        self.assertEqual(csw.normalize_model("gpt-daybreak-blue-latest[1m]", self.proxy), "gpt-daybreak-blue-latest")
-
-    def test_codex_context_is_not_increased_to_the_api_specification(self):
-        target = copy.deepcopy(self.proxy)
-        target["env"]["ANTHROPIC_MODEL"] = "gpt-daybreak-blue-latest[1m]"
-        target["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"] = "1"
-        csw.prefer_supported_context(target)
-        self.assertEqual(target["env"]["ANTHROPIC_MODEL"], "gpt-daybreak-blue-latest")
-        self.assertEqual(target["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "272000")
-        self.assertEqual(target["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "272000")
-        self.assertNotIn("CLAUDE_CODE_DISABLE_1M_CONTEXT", target["env"])
-
-    def test_context_preference_is_idempotent_and_keeps_compaction_margin(self):
-        target = copy.deepcopy(self.direct)
-        csw.prefer_supported_context(target)
-        once = copy.deepcopy(target)
-        csw.prefer_supported_context(target)
-        self.assertEqual(target, once)
-        self.assertEqual(target["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "deepseek-flash[1m]")
-        self.assertEqual(target["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "786432")
-
-    def test_codex_custom_window_flags_do_not_leak_into_claude(self):
-        with patch.object(csw, "authenticated", return_value=True), patch.object(csw, "proxy_ready", return_value=True):
-            csw.switch("codex")
-        self.assertEqual(csw.read_json(csw.LIVE)["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"], "")
-        csw.switch("claude")
-        current = csw.read_json(csw.LIVE)
-        self.assertEqual(current["model"], "opus[1m]")
-        self.assertEqual(current["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"], "")
-        self.assertEqual(current["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "")
-
-    def test_cursor_context_is_not_inferred_from_claude_model_name(self):
-        target = copy.deepcopy(self.proxy)
-        target["env"]["ANTHROPIC_MODEL"] = "cursor:composer-2.5"
-        self.assertIsNone(csw.documented_context("cursor:claude-opus-5-thinking-high", target))
-        self.assertEqual(csw.context_label("cursor:claude-opus-5-thinking-high", target), "sin verificar")
-
-    def test_statusline_reports_actual_client_window(self):
-        text = csw.status_model({"model": {"id": "gpt-daybreak-blue-latest"}, "context_window": {"context_window_size": 272000}}, {"CSW_PROFILE": "codex", "CSW_PROVIDER": "Codex"})
-        self.assertTrue(text.endswith("ctx 272K"))
-
-    def test_native_codex_override_uses_extended_window_despite_experimental_flag(self):
-        csw.write_json(csw.CODEX_NATIVE_CATALOG, {"models": [{"slug": "gpt-daybreak-blue-latest", "context_window": 272000, "max_context_window": 872000, "effective_context_window_percent": 95, "supports_experimental_context": False}]})
-        csw.CODEX_NATIVE_CONFIG.write_text("model_context_window = 1050000\nmodel_auto_compact_token_limit = 997500\n")
-        budget = csw.codex_context_budget("gpt-daybreak-blue-latest")
-        self.assertEqual(budget["window"], 872000)
-        self.assertEqual(budget["compact"], 872000)
-        self.assertEqual(budget["native_effective"], 828400)
-        self.assertEqual(budget["requested"], 1050000)
-        target = copy.deepcopy(self.proxy)
-        target["env"]["ANTHROPIC_MODEL"] = "gpt-daybreak-blue-latest"
-        csw.prefer_supported_context(target)
-        self.assertEqual(target["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "872000")
-        self.assertEqual(target["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "872000")
-
-    def test_native_codex_default_is_not_treated_as_the_maximum(self):
-        csw.write_json(csw.CODEX_NATIVE_CATALOG, {"models": [{"slug": "gpt-6-astra", "context_window": 272000, "max_context_window": 872000, "effective_context_window_percent": 95}]})
-        self.assertEqual(csw.codex_context_budget("gpt-6-astra")["window"], 272000)
-        csw.CODEX_NATIVE_CONFIG.write_text("model_context_window = 800000\n")
-        self.assertEqual(csw.codex_context_budget("gpt-6-astra")["window"], 800000)
-        self.assertEqual(csw.codex_context_budget("gpt-6-astra")["compact"], 800000)
-        self.assertEqual(csw.codex_context_budget("gpt-6-astra")["native_effective"], 760000)
-
-    def test_native_codex_honors_smaller_compaction_setting_and_per_model_maximum(self):
-        csw.write_json(csw.CODEX_NATIVE_CATALOG, {"models": [{"slug": "gpt-5.5", "context_window": 272000, "max_context_window": 272000, "effective_context_window_percent": 95}]})
-        csw.CODEX_NATIVE_CONFIG.write_text("model_context_window = 1050000\nmodel_auto_compact_token_limit = 200000\n")
-        budget = csw.codex_context_budget("gpt-5.5-fast")
-        self.assertEqual(budget["window"], 272000)
-        self.assertEqual(budget["compact"], 200000)
-
-    def test_launch_model_override_recalculates_context_without_changing_profile(self):
-        csw.write_json(csw.CODEX_NATIVE_CATALOG, {"models": [
-            {"slug": "gpt-5.6-sol", "context_window": 272000, "max_context_window": 872000, "effective_context_window_percent": 95},
-            {"slug": "gpt-5.5", "context_window": 272000, "max_context_window": 272000, "effective_context_window_percent": 95},
-        ]})
-        csw.CODEX_NATIVE_CONFIG.write_text("model_context_window = 1050000\n")
-        before = csw.LIVE.read_bytes()
-        profile = csw.ROOT / csw.ALIASES["codex"]
-        profile_before = profile.read_bytes()
-
-        def launch(command, env, tick=None):
-            data = csw.read_json(Path(command[command.index("--settings") + 1]))
-            for values in (env, data["env"]):
-                self.assertEqual(values["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "272000")
-                self.assertEqual(values["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "272000")
-            return 0
-
-        for arguments in (["--model", "gpt-5.5"], ["--model=gpt-5.5"]):
-            with self.subTest(arguments=arguments), patch.object(csw, "check_proxy"), patch.object(csw, "configure_model_picker"), patch.object(csw, "run_child", side_effect=launch):
-                self.assertEqual(csw.run_claude(["codex", "--", *arguments, "-p", "test"]), 0)
-        self.assertEqual(csw.LIVE.read_bytes(), before)
-        self.assertEqual(profile.read_bytes(), profile_before)
-
-
-@unittest.skipUnless(os.name == "nt", "Windows service emulation")
-class WindowsServiceTest(unittest.TestCase):
-    def setUp(self):
-        # Never touch the real logon Run key from tests.
-        import winreg
-        portable = csw.portable_module()
-        p = patch.object(portable, "RUN_KEY", r"Software\csw-test-run")
-        p.start()
-        self.addCleanup(p.stop)
-        self.addCleanup(lambda: winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\csw-test-run")
-                        if self._key_exists() else None)
+        temporary = tempfile.TemporaryDirectory(prefix="csw-test-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for name, value in {"ROOT": root, "LIVE": root / "settings.json", "CONFIG_ROOT": root / "proxy",
+                            "CODEX_CONFIG": root / "config.toml", "CODEX_CATALOG": root / "models_cache.json"}.items():
+            self.enterContext(patch.object(csw, name, value))
+        self.enterContext(patch.dict(os.environ, {"ANTHROPIC_API_KEY": "of-this-shell", "CLAUDE_CONFIG_DIR": "/of/this/shell"}))
+        self.services = []
+        self.enterContext(patch.object(csw, "systemctl", side_effect=lambda *args, **_: self.services.append(args)))
+        self.enterContext(patch.object(csw, "answers", return_value=True))
+        self.enterContext(patch.object(csw, "authenticated", return_value=True))
+        self.programs = self.enterContext(patch.object(csw.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")))
+        self.enterContext(patch.object(csw.urllib.request, "urlopen", side_effect=urllib.error.URLError("no network in tests")))
+
+        csw.write_json(csw.LIVE, {"env": {"MY_VARIABLE": "kept"}, "model": "opus", "theme": "dark", "hooks": {"Stop": [MINE]}})
+        self.account("CLAUDE.main", {"env": {}, "model": "opus"})
+        self.account("CLAUDE.work", {"env": {}, "model": "sonnet"})
+        self.account("CODEX.main", {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18765", "ANTHROPIC_AUTH_TOKEN": "unused"},
+                                    "model": "gpt-6"}, [("gpt-7", 872_000), ("gpt-6", 272_000)])
+        self.account("DEEPSEEK.main", {"env": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+                                               "ANTHROPIC_AUTH_TOKEN": "deepseek-key"}, "model": "deepseek-v4-pro[1m]"},
+                     [("deepseek-v4-pro", 1_000_000), ("deepseek-flash", 1_000_000)])
+        csw.atomic_write(root / ".claude-login", "settings.json.CLAUDE.main.bak\n")
+        self.credentials(root, "main")
+        self.credentials(root / "accounts/claude/work", "work")
+
+    def account(self, name, data, models=()):
+        path = csw.ROOT / f"settings.json.{name}.bak"
+        csw.write_json(path, data)
+        if models:
+            csw.model_cache(path).parent.mkdir(exist_ok=True)
+            csw.write_json(csw.model_cache(path), {"fetched_at": int(time.time()), "models": [
+                {"model": model, "label": model.upper(), "window": window} for model, window in models]})
+        return path
 
     @staticmethod
-    def _key_exists():
+    def credentials(directory, name):
+        directory.mkdir(parents=True, exist_ok=True)
+        csw.write_json(directory / ".credentials.json", {"claudeAiOauth": {"accessToken": name, "refreshToken": name + "-refresh"}})
+        csw.write_json(directory / ".claude.json", {"oauthAccount": {"emailAddress": name + "@example.invalid"}})
+
+    def csw(self, *args, stdin=""):
+        """Run a command. Returns (exit status, what it printed)."""
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), patch.object(csw.sys, "stdin", io.StringIO(stdin)):
+            status = csw.main(list(args))
+        return status, output.getvalue()
+
+    def opened(self, *args):
+        """The Claude Code that a command opens: (arguments, environment)."""
+        with patch.object(csw, "run_child", return_value=0) as child:
+            self.assertEqual(self.csw(*args)[0], 0)
+        command, environment = child.call_args.args[:2]
+        self.assertEqual(command[0], csw.CLAUDE_BIN)
+        return command[1:], environment
+
+    @property
+    def live(self):
+        return csw.read_json(csw.LIVE)
+
+    def login(self, directory=None):
+        return csw.load_json((directory or csw.ROOT) / ".credentials.json")["claudeAiOauth"]["refreshToken"]
+
+
+class NamesTest(Accounts):
+    def test_an_account_is_found_by_number_name_or_the_part_only_one_has(self):
+        for value in ("3", "codex:main", "codex", "CODEX"):
+            self.assertEqual(csw.resolve(value).name, "settings.json.CODEX.main.bak")
+        self.assertEqual(csw.profile_label(csw.resolve("work")), "claude:work")
+        with self.assertRaisesRegex(ValueError, "claude:main, codex:main, deepseek:main"):
+            csw.resolve("main")
+        for value in ("0", "9", "nothing", "../settings.json", "settings.json"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "csw list"):
+                csw.resolve(value)
+
+    def test_only_account_files_count(self):
+        before = csw.profiles()
+        for name in ("settings.json.old", "settings.json.UNKNOWN.x.bak", "settings.json.CLAUDE.Bad Name.bak"):
+            csw.write_json(csw.ROOT / name, {})
+        self.assertEqual(csw.profiles(), before)
+
+    def test_accounts_without_a_name_from_older_versions_still_work(self):
+        path = self.account("DS", {"env": {"ANTHROPIC_MODEL": "deepseek-flash"}, "model": "sonnet"})
+        self.assertEqual((csw.provider(path), csw.profile_label(path)), ("DeepSeek", "deepseek"))
+        self.assertEqual((csw.resolve("deepseek"), csw.starting_model(path)), (path, "deepseek-flash"))
+
+    def test_the_list_marks_where_new_sessions_start(self):
+        self.assertRegex(self.csw("list")[1], r"(?m)^>  1  claude:main +opus$")
+        self.csw("deepseek")
+        listing = self.csw()[1]  # without a terminal, csw alone lists
+        self.assertRegex(listing, r"(?m)^>  4  deepseek:main +deepseek-v4-pro\[1m\]$")
+        self.assertRegex(listing, r"(?m)^   1  claude:main +opus$")
+        self.assertIn("Los modelos de Claude van con claude:main", listing)
+
+    def test_an_unknown_command_changes_nothing(self):
+        before = csw.LIVE.read_bytes()
+        for args in (["nonsense"], ["list", "x"], ["run", "nonsense"], ["add", "claude"], ["login", "codex", "--other"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.csw(*args)
+        self.assertEqual(csw.LIVE.read_bytes(), before)
+
+
+class ModelsTest(Accounts):
+    def catalog(self, *models):
+        csw.write_json(csw.CODEX_CATALOG, {"models": [
+            {"slug": slug, "display_name": slug.upper(), "visibility": "list", "supported_in_api": True, **extra} for slug, extra in models]})
+
+    def test_codex_offers_what_its_own_model_list_shows(self):
+        self.catalog(("gpt-2", {"priority": 2, "context_window": 272_000, "max_context_window": 872_000}),
+                     ("gpt-1", {"priority": 1, "context_window": 272_000}),
+                     ("gpt-hidden", {"visibility": "hide"}), ("gpt-app-only", {"supported_in_api": False}), ("codex-review", {}))
+        rows = csw.fetch_models(csw.resolve("codex"))
+        self.assertEqual([(row["model"], row["label"], row["window"]) for row in rows],
+                         [("gpt-1", "GPT-1", 272_000), ("gpt-2", "GPT-2", 272_000)])
+        csw.CODEX_CONFIG.write_text("model_context_window = 1050000\n")  # each model gives what it can of that
+        self.assertEqual([row["window"] for row in csw.fetch_models(csw.resolve("codex"))], [272_000, 872_000])
+
+    def test_without_codex_cli_the_proxy_says_which_models_there_are(self):
+        self.programs.return_value.stdout = "cursor: x\ncodex: gpt-1, other, gpt-2\n"
+        self.assertEqual([row["model"] for row in csw.fetch_models(csw.resolve("codex"))], ["gpt-1", "gpt-2"])
+
+    def test_the_list_is_kept_an_hour_and_when_the_provider_fails(self):
+        path = csw.resolve("deepseek")
+        saved = csw.load_json(csw.model_cache(path))
+        with patch.object(csw, "fetch_models", side_effect=urllib.error.URLError("down")) as fetch:
+            self.assertEqual(csw.models(path), saved["models"])
+            fetch.assert_not_called()
+            csw.write_json(csw.model_cache(path), {**saved, "fetched_at": 0})
+            self.assertEqual(csw.models(path), saved["models"])
+            fetch.assert_called_once()
+            with self.assertRaises(OSError):  # asked for explicitly: say that it failed
+                csw.models(path, refresh=True)
+        with patch.object(csw, "fetch_models", return_value=[{"model": "deepseek-5", "label": "5"}]):
+            self.assertIn("deepseek-5", self.csw("models", "deepseek")[1])
+        self.assertEqual(csw.starting_model(path), "deepseek-5")  # the saved one is gone
+
+    def test_orcarouter_puts_its_default_first_and_remembers_the_windows_it_omits(self):
+        path = self.account("ORCAROUTER.main", {"env": {"ANTHROPIC_AUTH_TOKEN": "orca-key"}, "model": "orcarouter/auto"},
+                            [("known", 262_144)])
+        answer = {"data": [{"id": "big", "name": "Big one", "context_length": 1_048_576}, {"id": "known"}, {"id": "orcarouter/auto"}]}
+        with patch.object(csw.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(answer).encode())) as request:
+            rows = csw.models(path, refresh=True)
+        self.assertEqual([(csw.model_id(row), row["label"], csw.window_label(row)) for row in rows],
+                         [("orcarouter/auto", "orcarouter/auto", "sin verificar"), ("big[1m]", "Big one", "1M"), ("known", "known", "262K")])
+        self.assertEqual(request.call_args.args[0].headers, {"Authorization": "Bearer orca-key"})
+
+    def test_cursor_receives_only_the_access_token_and_never_in_its_arguments(self):
+        path = self.account("CURSOR.main", {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18772"}, "model": "cursor:composer"})
+        directory = csw.CONFIG_ROOT / "accounts/cursor-main/cursor"
+        directory.mkdir(parents=True)
+        csw.write_json(directory / "auth.json", {"accessToken": "cursor-access", "refreshToken": "never"})
+        self.programs.return_value.stdout = "Models\n\ngpt-6-high - GPT 6 High\ncomposer - Composer\n"
+        self.assertEqual([row["model"] for row in csw.models(path, refresh=True)], ["cursor:gpt-6-high", "cursor:composer"])
+        self.assertEqual(self.programs.call_args.kwargs["env"]["CURSOR_AUTH_TOKEN"], "cursor-access")
+        self.assertNotIn("cursor-access", str(self.programs.call_args.args))
+        self.assertNotIn("never", str(self.programs.call_args))
+        self.assertEqual(csw.normalize_model("cursor-ask:composer", path), "cursor-ask:composer")
+        self.assertEqual(csw.normalize_model("gpt-6-high", path), "cursor:gpt-6-high")
+
+    def test_models_get_the_mark_claude_code_reads_their_window_from(self):
+        for model, expected in (("deepseek-flash", "deepseek-flash[1m]"), ("gpt-6[1m]", "gpt-6"), ("gpt-6-fast", "gpt-6-fast"),
+                                ("opus", "opus"), ("claude-opus-5-5[1m]", "claude-opus-5-5[1m]")):
+            self.assertEqual(csw.normalize_model(model), expected)
+        with self.assertRaisesRegex(ValueError, "codex:main no ofrece deepseek-flash"):
+            csw.normalize_model("deepseek-flash", csw.resolve("codex"))
+
+    def test_choosing_the_model_an_account_starts_with(self):
+        before = csw.LIVE.read_bytes()
+        self.csw("model", "codex", "gpt-7")
+        self.assertEqual(csw.read_json(csw.resolve("codex"))["model"], "gpt-7")
+        self.csw("model", "claude:work", "fable")
+        self.assertEqual(csw.LIVE.read_bytes(), before)
+        self.csw("model", "claude:main", "fable")  # new sessions start there
+        self.assertEqual(self.live["model"], "fable")
+        for args in (("codex", "gpt-none"), ("codex",)):  # not offered, and nobody to ask
+            with self.assertRaises(ValueError):
+                self.csw("model", *args)
+        self.assertEqual(csw.read_json(csw.resolve("codex"))["model"], "gpt-7")
+
+
+class RouterTest(Accounts):
+    def test_on_adds_the_other_accounts_to_the_session_and_off_takes_them_away(self):
+        before = self.live
+        self.csw("router", "on")
+        self.assertEqual(self.live["env"], {"MY_VARIABLE": "kept", "ANTHROPIC_BASE_URL": csw.native_url(), "ANTHROPIC_API_KEY": "",
+                                            "ANTHROPIC_AUTH_TOKEN": "", "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "872000"})
+        self.assertNotIn("deepseek-key", csw.LIVE.read_text())
+        picker = self.live["modelPicker"]
+        self.assertFalse(picker["replaceBuiltInOptions"])  # after Claude's own
+        self.assertEqual([row["model"] for row in picker["options"]], ["gpt-7", "gpt-6", "deepseek-v4-pro[1m]", "deepseek-flash[1m]"])
+        self.assertEqual(picker["options"][0], {"model": "gpt-7", "label": "Codex · GPT-7", "description": "gpt-7 · contexto 872K"})
+        self.assertEqual(self.live["hooks"]["Stop"], [MINE])
+        for event in ("SessionStart", "UserPromptSubmit", "StopFailure"):
+            self.assertTrue(self.live["hooks"][event][0]["hooks"][0]["command"].endswith("csw hook"))
+        self.assertIn(("enable", csw.ROUTER_UNIT), self.services)
+        written = csw.LIVE.read_bytes()
+        self.csw("router", "on")
+        self.assertEqual(csw.LIVE.read_bytes(), written)
+
+        self.csw("deepseek")
+        self.csw("router", "off")
+        self.assertEqual(self.live, {**before, "model": "default", "env": {
+            "MY_VARIABLE": "kept", "ANTHROPIC_BASE_URL": "", "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""}})
+        self.assertEqual((csw.native_url(), self.services[-1]), ("", ("disable", "--now", csw.ROUTER_UNIT)))
+
+    def test_nothing_changes_if_it_cannot_work(self):
+        before = csw.LIVE.read_bytes()
+        with patch.object(csw, "ensure_router", return_value=False), self.assertRaisesRegex(ValueError, "no se ha cambiado nada"):
+            self.csw("router", "on")
+        for name in ("main", "work"):
+            (csw.ROOT / f"settings.json.CLAUDE.{name}.bak").unlink()
+        with self.assertRaisesRegex(ValueError, "cuenta de Claude"):
+            self.csw("router", "on")
+        self.assertEqual((csw.LIVE.read_bytes(), csw.router_key()), (before, ""))
+
+    def test_each_model_goes_to_its_account(self):
+        self.assertEqual(csw.route_model("deepseek-flash[1m]"), {
+            "url": "https://api.deepseek.com/anthropic", "token": "deepseek-key", "account": "deepseek:main"})
+        self.assertEqual(csw.route_model("gpt-6-fast")["account"], "codex:main")
+        for model in ("claude-opus-5-5", "unknown", "", None):
+            self.assertIsNone(csw.route_model(model))
+        # A session that names its account never leaves it, not even for Claude Code's own small requests.
+        self.assertEqual(csw.route_model("claude-haiku-4-5", "deepseek:main")["model"], "deepseek-v4-pro")
+        self.assertNotIn("model", csw.route_model("deepseek-flash", "deepseek:main"))
+        for account in ("claude:main", "codex:other"):
+            self.assertIsNone(csw.route_model("gpt-6", account))
+
+    def test_a_list_of_hundreds_adds_only_its_default_model(self):
+        self.account("ORCAROUTER.main", {"env": {}, "model": "m7"}, [(f"m{number}", None) for number in range(200)])
+        self.assertEqual([row["model"] for row in csw.picker_options() if "Orca" in row["label"]], ["m7"])
+        self.assertEqual(csw.find_model("m150")[1]["model"], "m150")  # written by hand, any other works too
+
+    def test_new_models_reach_the_sessions_by_themselves(self):
+        self.csw("router", "on")
+
+        def fetch(path):
+            if csw.provider(path) == "Codex":
+                return [{"model": "gpt-8", "label": "8"}]
+            raise OSError("down")
+        with patch.object(csw, "fetch_models", side_effect=fetch):
+            csw.renew_models()
+        self.assertEqual([row["model"] for row in self.live["modelPicker"]["options"]], ["gpt-8", "deepseek-v4-pro[1m]", "deepseek-flash[1m]"])
+
+    def test_the_hook_starts_a_stopped_router_and_blocks_only_if_it_cannot(self):
+        self.assertEqual(self.csw("hook", stdin="{}"), (0, ""))  # router off: nothing to do
+        self.csw("router", "on")
+        self.services.clear()
+        for name in ("hook", "shared-hook", "inherit-hook"):  # sessions opened before the update use the old names
+            self.assertEqual(self.csw(name, stdin="{}"), (0, ""))
+        self.assertEqual(self.services, [])
+        with patch.object(csw, "answers", side_effect=[False, False, False, True]):
+            self.assertEqual(self.csw("hook", stdin="{}"), (0, ""))
+        self.assertEqual(self.services, [("start", csw.ROUTER_UNIT)])
+        with patch.object(csw, "answers", return_value=False), patch.object(csw.time, "time", side_effect=range(0, 1000, 5)):
+            status, text = self.csw("hook", stdin="{}")
+        self.assertEqual(status, 2)
+        self.assertIn("csw router off", text)
+
+    def test_restart_and_status(self):
+        with self.assertRaisesRegex(ValueError, "csw router on"):
+            self.csw("router", "restart")
+        self.assertIn("apagado", self.csw("router")[1])
+        self.csw("router", "on")
+        self.assertIn("activo", self.csw("router", "status")[1])
+        self.csw("router", "restart")
+        self.assertEqual(self.services[-1], ("stop", csw.ROUTER_UNIT))
+        with patch.object(csw, "answers", return_value=False):
+            self.assertIn("csw router restart", self.csw("router")[1])
+
+
+class UpgradeTest(Accounts):
+    def old_settings(self, **env):
+        old = '"C:/Python311/python.exe" C:/Users/x/.local/bin/csw '
+        csw.write_json(csw.LIVE, {
+            "env": {"MY_VARIABLE": "kept", "CSW_PROFILE": "codex:main", "CSW_PROVIDER": "Codex", "ANTHROPIC_AUTH_TOKEN": "unused",
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18771", "CLAUDE_CODE_SUBAGENT_MODEL": "inherit", "ENABLE_TOOL_SEARCH": "false", **env},
+            "model": "gpt-6", "apiKeyHelper": "", "modelPicker": {"replaceBuiltInOptions": True, "options": []},
+            "hooks": {"PreToolUse": [MINE, {"matcher": "^(Agent|Workflow)$", "hooks": [{"type": "command", "command": old + "inherit-hook"}]}],
+                      "Stop": [{"hooks": [*MINE["hooks"], {"type": "command", "command": old + "shared-hook"}]}],
+                      "SessionEnd": [{"hooks": [{"type": "command", "command": "/usr/bin/python3 /home/x/.local/bin/csw shared-hook"}]}]}})
+
+    def test_settings_of_older_versions_become_native_ones(self):
+        self.old_settings()
+        self.csw("init")
+        self.assertEqual(set(self.live["env"]), {"MY_VARIABLE", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                                                 "CLAUDE_CODE_MAX_CONTEXT_TOKENS"})
+        self.assertEqual((self.live["env"]["ANTHROPIC_BASE_URL"], self.live["env"]["ANTHROPIC_AUTH_TOKEN"]), (csw.native_url(), ""))
+        self.assertEqual(self.live["model"], "gpt-6")  # what the user had chosen
+        self.assertNotIn("apiKeyHelper", self.live)
+        hooks = self.live["hooks"]
+        self.assertEqual((hooks["PreToolUse"], hooks["Stop"], hooks.get("SessionEnd")), ([MINE], [MINE], None))
+        self.assertNotRegex(json.dumps(hooks), "shared-hook|inherit-hook")
+
+    def test_updating_restarts_the_router_but_respects_one_turned_off(self):
+        self.csw("router", "on")
+        self.services.clear()
+        self.csw("init")
+        self.assertIn(("stop", csw.ROUTER_UNIT), self.services)
+        self.csw("router", "off")
+        self.csw("init")
+        self.assertEqual(csw.router_key(), "")
+
+    def test_the_first_run_registers_the_login_claude_code_has(self):
+        for path in csw.profiles():
+            path.unlink()
+        csw.write_json(csw.ROOT / ".claude.json", {"oauthAccount": {"emailAddress": "Ana.Lopez@example.invalid"}})
+        self.assertIn("claude:ana-lopez", self.csw("init")[1])
+        path = csw.ROOT / "settings.json.CLAUDE.ana-lopez.bak"
+        self.assertEqual((csw.claude_login(), csw.read_json(path)), (path, {"env": {}, "model": "opus"}))
+        self.assertEqual(csw.router_key(), "")  # Claude alone needs no router
+        before = path.read_bytes()
+        self.csw("init")
+        self.assertEqual((path.read_bytes(), csw.profiles()), (before, [path]))
+
+    def test_without_a_login_the_first_run_only_explains(self):
+        for path in [*csw.profiles(), csw.ROOT / ".credentials.json"]:
+            path.unlink()
+        self.assertIn("/login", self.csw("init")[1])
+        self.assertEqual(csw.profiles(), [])
+
+    def test_a_damaged_settings_file_is_never_overwritten(self):
+        csw.atomic_write(csw.LIVE, "{damaged")
+        for args in (["router", "on"], ["claude:work"], ["model", "codex", "gpt-7"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.csw(*args)
+        self.assertEqual((csw.LIVE.read_text(), self.login()), ("{damaged", "main-refresh"))
+
+    @unittest.skipIf(os.name == "nt", "Windows relies on the permissions of the user's folder")
+    def test_files_with_secrets_are_private(self):
+        self.csw("router", "on")
+        for path in (csw.LIVE, csw.ROOT / "router.key", csw.resolve("deepseek")):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+class ClaudeLoginTest(Accounts):
+    def test_switching_swaps_the_login_claude_code_itself_uses(self):
+        csw.write_json(csw.ROOT / ".credentials.json", {"mcpOAuth": {"keep": 1}, "claudeAiOauth": {"refreshToken": "main-refresh"}})
+        csw.write_json(csw.ROOT / ".claude.json", {"userID": "keep", "oauthAccount": {"emailAddress": "main@example.invalid"}})
+        self.csw("work")
+        self.assertEqual(csw.load_json(csw.ROOT / ".credentials.json"),
+                         {"mcpOAuth": {"keep": 1}, "claudeAiOauth": {"accessToken": "work", "refreshToken": "work-refresh"}})
+        self.assertEqual(csw.load_json(csw.ROOT / ".claude.json"), {"userID": "keep", "oauthAccount": {"emailAddress": "work@example.invalid"}})
+        self.assertEqual((csw.claude_login(), self.live["model"]), (csw.resolve("work"), "sonnet"))
+        # Claude Code renews the login while it is in use: that one is kept for the next time.
+        self.credentials(csw.ROOT, "renewed")
+        self.csw("1")
+        self.assertEqual((self.login(), self.login(csw.ROOT / "accounts/claude/work")), ("main-refresh", "renewed-refresh"))
+        self.assertEqual(self.live["model"], "opus")
+
+    def test_an_account_without_login_or_with_an_open_session_changes_nothing(self):
+        before = csw.LIVE.read_bytes()
+        with csw.account_lock(csw.resolve("work")), self.assertRaisesRegex(ValueError, "sesión abierta"):
+            self.csw("work")
+        (csw.ROOT / "accounts/claude/work/.credentials.json").unlink()
+        with self.assertRaisesRegex(ValueError, "csw login claude:work"):
+            self.csw("work")
+        self.assertEqual((csw.LIVE.read_bytes(), self.login()), (before, "main-refresh"))
+
+    def test_going_through_another_provider_keeps_the_claude_model(self):
+        csw.write_json(csw.LIVE, {**self.live, "model": "fable"})  # chosen with /model
+        self.csw("codex")
+        self.assertEqual((self.live["model"], csw.claude_login()), ("gpt-6", csw.resolve("claude:main")))
+        self.csw("deepseek")
+        self.csw("claude:main")
+        self.assertEqual(self.live["model"], "fable")
+
+    def test_a_second_account_has_its_own_login_and_shares_the_rest(self):
+        (csw.ROOT / "skills").mkdir()
+        csw.write_json(csw.ROOT / ".claude.json", {"mcpServers": {"mine": {"command": "x"}}, "oauthAccount": {"emailAddress": "main"}})
+        with patch.object(csw.subprocess, "call", return_value=0) as call:
+            self.csw("add", "claude", "new")
+        self.assertEqual(call.call_args.args[0][1:], ["--setting-sources", "", "auth", "login", "--claudeai"])
+        environment = call.call_args.kwargs["env"]
+        directory = Path(environment["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(directory, csw.ROOT / "accounts/claude/new")
+        self.assertNotIn("ANTHROPIC_API_KEY", environment)
+        self.assertEqual((directory / "skills").resolve(), (csw.ROOT / "skills").resolve())
+        self.assertFalse((directory / ".credentials.json").exists())
+        self.assertEqual(csw.load_json(directory / ".claude.json"), {"mcpServers": {"mine": {"command": "x"}}})
+        self.assertEqual(csw.claude_login(), csw.resolve("claude:main"))
+
+    def test_renewing_the_login_in_use_renews_the_one_claude_code_reads(self):
+        with patch.object(csw.subprocess, "call", return_value=0) as call:
+            self.csw("login", "claude:main")
+        self.assertEqual(call.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(csw.ROOT))
+
+    def test_the_first_claude_account_is_the_one_in_use(self):
+        for path in [*csw.profiles(), csw.ROOT / ".claude-login", csw.ROOT / ".credentials.json"]:
+            path.unlink()
+
+        def browser_login(command, env):
+            self.credentials(Path(env["CLAUDE_CONFIG_DIR"]), "first")
+            return 0
+        with patch.object(csw.subprocess, "call", side_effect=browser_login):
+            self.csw("add", "claude", "first")
+        self.assertEqual((csw.claude_login(), self.login()), (csw.resolve("first"), "first-refresh"))
+
+    def test_renaming_takes_the_login_along(self):
+        self.csw("rename", "claude:main", "one")
+        self.csw("rename", "work", "two")
+        self.assertEqual(csw.claude_login(), csw.resolve("claude:one"))
+        self.csw("two")
+        self.csw("claude:one")
+        self.assertEqual((self.login(), self.login(csw.ROOT / "accounts/claude/two")), ("main-refresh", "work-refresh"))
+        self.csw("rename", "deepseek", "ds")
+        self.assertEqual(len(csw.offered(csw.resolve("ds"))), 2)
+        for account, name in (("two", "one"), ("codex", "x"), ("two", "Bad Name")):
+            with self.subTest(account=account, name=name), self.assertRaises(ValueError):
+                self.csw("rename", account, name)
+
+
+class OtherAccountsTest(Accounts):
+    def test_an_api_key_is_asked_once_stored_apart_and_turns_the_router_on(self):
+        answer = io.BytesIO(b'{"data": [{"id": "glm-5.3-flash"}, {"id": "glm-5.3"}, {"id": "embedding"}]}')
+        with patch.object(csw.getpass, "getpass", return_value=" glm-key "), patch.object(csw.urllib.request, "urlopen", return_value=answer):
+            self.csw("add", "glm", "home")
+        self.assertEqual(csw.read_json(csw.resolve("glm")), {
+            "env": {"ANTHROPIC_BASE_URL": "https://api.z.ai/api/anthropic", "ANTHROPIC_AUTH_TOKEN": "glm-key"}, "model": "glm-5.3"})
+        self.assertIn("glm-5.3-flash[1m]", [row["model"] for row in self.live["modelPicker"]["options"]])
+        self.assertNotIn("glm-key", csw.LIVE.read_text())
+        with patch.object(csw.getpass, "getpass", return_value="wrong"):  # the provider rejects it
+            self.assertIn("comprueba que sea la correcta", self.csw("add", "deepseek", "second")[1])
+        with patch.object(csw.getpass, "getpass", return_value=""), self.assertRaisesRegex(ValueError, "vacía"):
+            self.csw("add", "deepseek", "third")
+        with self.assertRaisesRegex(ValueError, "csw login"):
+            self.csw("add", "deepseek", "main")
+        self.assertEqual([csw.profile_label(path) for path in csw.other_accounts()], ["codex:main", "deepseek:main", "deepseek:second", "glm:home"])
+
+    def test_each_codex_account_has_its_own_proxy_and_login(self):
+        with patch.object(csw.subprocess, "call", return_value=0) as call, patch.dict(os.environ, {"CURSOR_AUTH_TOKEN": "of-this-shell"}):
+            self.csw("add", "codex", "one")
+            self.assertEqual(call.call_args.args[0], ["claude-code-proxy", "codex", "auth", "device"])  # a short code, no browser
+            self.assertEqual(call.call_args.kwargs["env"]["CCP_CONFIG_DIR"], str(csw.CONFIG_ROOT / "accounts/codex-one"))
+            self.assertNotIn("CURSOR_AUTH_TOKEN", call.call_args.kwargs["env"])
+            self.csw("add", "codex", "two", "--browser")
+            self.assertEqual(call.call_args.args[0][-1], "login")
+        self.assertIn(("enable", "--now", "claude-code-proxy@codex-one.service"), self.services)
+        urls = {csw.read_json(csw.resolve(name))["env"]["ANTHROPIC_BASE_URL"] for name in ("codex:one", "codex:two", "codex:main")}
+        self.assertEqual(len(urls), 3)
+        self.assertNotIn(f"http://127.0.0.1:{csw.ROUTER_PORT}", urls)
+
+    def test_a_stopped_proxy_is_started_and_a_missing_login_explained(self):
+        with patch.object(csw, "answers", side_effect=[False, False, True]):
+            csw.check_proxy(csw.resolve("codex"))
+        self.assertEqual(self.services, [("start", "claude-code-proxy@codex-main.service")])
+        with patch.object(csw, "authenticated", return_value=False):
+            self.assertFalse(csw.revive_account("codex:main"))
+            with self.assertRaisesRegex(ValueError, "csw login codex:main"):
+                self.csw("run", "codex")
+        self.assertTrue(csw.revive_account("codex:main"))
+
+    def test_doctor_says_what_each_account_is_missing(self):
+        self.assertEqual(self.csw("doctor")[0], 0)
+        (csw.ROOT / "accounts/claude/work/.credentials.json").unlink()
+        csw.write_json(csw.resolve("deepseek"), {"env": {}, "model": "x"})
+        with patch.object(csw, "authenticated", return_value=False):
+            status, text = self.csw("doctor")
+        self.assertEqual(status, 1)
+        self.assertEqual([line.split()[1] for line in text.splitlines() if line.startswith("!!")], ["claude:work", "codex:main", "deepseek:main"])
+        for fix in ("csw login claude:work", "csw login codex:main", "csw remove deepseek:main"):
+            self.assertIn(fix, text)
+
+
+class RemovalTest(Accounts):
+    def archive(self):
+        return next((csw.ROOT / "removed-accounts").iterdir())
+
+    def test_a_removed_account_comes_back_whole(self):
+        for name in ("codex:main", "deepseek:main", "claude:work"):
+            with self.subTest(name=name):
+                path, (directory, _) = csw.resolve(name), csw.account_directory(csw.resolve(name))
+                if directory:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    (directory / "secret").write_text("login")
+                before, models = path.read_bytes(), csw.offered(path)
+                self.csw("remove", name)
+                self.assertFalse(path.exists() or (directory and directory.exists()))
+                self.csw("restore", self.archive().name)
+                self.assertEqual((path.read_bytes(), csw.offered(path)), (before, models))
+                self.assertTrue(not directory or (directory / "secret").is_file())
+                shutil.rmtree(self.archive())
+        self.assertEqual(self.services, [("disable", "--now", "claude-code-proxy@codex-main.service"),
+                                         ("enable", "--now", "claude-code-proxy@codex-main.service")])
+
+    def test_removing_the_account_new_sessions_start_with_goes_back_to_claude(self):
+        self.csw("deepseek")
+        self.csw("remove", "deepseek")
+        self.assertEqual(self.live["model"], "opus")
+        self.assertNotIn("deepseek", json.dumps(self.live["modelPicker"]))
+
+    def test_an_account_in_use_stays(self):
+        with self.assertRaisesRegex(ValueError, "en uso"):
+            self.csw("remove", "claude:main")
+        with csw.account_lock(csw.resolve("codex")), self.assertRaisesRegex(ValueError, "sesión abierta"):
+            self.csw("remove", "codex")
+        self.assertEqual(len(csw.profiles()), 4)
+
+    def test_a_removal_that_fails_halfway_is_undone(self):
+        before = csw.resolve("codex").read_bytes()
+        directory = csw.account_directory(csw.resolve("codex"))[0]
+        directory.mkdir(parents=True)
+        rename = Path.rename
+
+        def fail(path, target):
+            if path == directory:
+                raise OSError("in use")
+            return rename(path, target)
+        with patch.object(Path, "rename", fail), self.assertRaises(OSError):
+            self.csw("remove", "codex")
+        self.assertEqual((csw.resolve("codex").read_bytes(), self.services[-1][0]), (before, "enable"))
+
+    def test_restoring_never_overwrites_nor_leaves_its_folder(self):
+        self.csw("remove", "deepseek")
+        self.account("DEEPSEEK.main", {"env": {}, "model": "x"})
+        for identifier in (self.archive().name, "../outside", "..", "/tmp/something", "nothing"):
+            with self.subTest(identifier=identifier), self.assertRaises(ValueError):
+                self.csw("restore", identifier)
+        csw.write_json(self.archive() / "metadata.json", {"profile": "../settings.json"})
+        with self.assertRaises(ValueError):
+            self.csw("restore", self.archive().name)
+
+
+class RunTest(Accounts):
+    def test_another_provider_runs_on_the_claude_login_with_its_model(self):
+        args, environment = self.opened("run", "codex", "--dangerously-skip-permissions", "--chrome")
+        self.assertEqual(args, ["--model", "gpt-6", "--dangerously-skip-permissions", "--chrome"])
+        self.assertEqual(environment["ANTHROPIC_BASE_URL"], csw.native_url())  # it turned the router on
+        self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(csw.ROOT))
+        self.assertNotIn("ANTHROPIC_API_KEY", environment)
+        self.assertEqual(self.live["model"], "opus")  # the other sessions are left alone
+        self.assertEqual(self.opened("run", "deepseek", "--", "--model=deepseek-flash", "hi")[0], ["--model=deepseek-flash[1m]", "hi"])
+        with self.assertRaisesRegex(ValueError, "no ofrece gpt-6"):
+            self.csw("run", "deepseek", "--model", "gpt-6")
+
+    def test_nothing_with_a_key_is_left_behind(self):
+        before = {path for path in csw.ROOT.rglob("*")}
+        self.csw("router", "on")
+        for args in (["codex"], ["deepseek", "--", "--bare", "-p", "hi"], ["claude:main"]):
+            args, environment = self.opened("run", *args)
+            self.assertNotIn("deepseek-key", json.dumps([args, environment]))
+            self.assertNotIn(csw.router_key(), json.dumps(args))  # other users of a Linux machine can read arguments
+        new = {path.name for path in set(csw.ROOT.rglob("*")) - before if path.is_file()}
+        self.assertEqual({name for name in new if not name.endswith(".lock")}, {"router.key"})
+
+    def test_a_bare_session_names_the_account_that_pays(self):
+        args, environment = self.opened("run", "deepseek:main", "--", "--bare", "-p", "--safe-mode", "--model", "deepseek-flash[1m]")
+        self.assertEqual(json.loads(args[1]), {"env": {"ANTHROPIC_AUTH_TOKEN": "csw/deepseek:main"}})
+        self.assertEqual(args[2:], ["--bare", "-p", "--safe-mode", "--model", "deepseek-flash[1m]"])
+        self.assertEqual((environment["ANTHROPIC_BASE_URL"], environment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]), (csw.native_url(), "872000"))
+        mine = csw.ROOT / "mine.json"
+        csw.write_json(mine, {"theme": "light", "env": {"MINE": "1"}})
+        for option in (["--settings", str(mine)], [f"--settings={mine.read_text()}"]):
+            args, _ = self.opened("run", "codex", "--bare", *option, "-p", "hi")
+            self.assertEqual(json.loads(args[1]), {"theme": "light", "env": {"MINE": "1", "ANTHROPIC_AUTH_TOKEN": "csw/codex:main"}})
+            self.assertEqual(args[2:], ["--model", "gpt-6", "--bare", "-p", "hi"])
+
+    def test_a_claude_account_starts_on_claude_whatever_the_others_start_on(self):
+        self.assertEqual(self.opened("run", "claude:main", "--chrome")[0], ["--chrome"])
+        self.csw("codex")
+        self.assertEqual(self.opened("run", "claude:main", "--chrome")[0], ["--model", "opus", "--chrome"])
+        self.assertEqual(self.opened("run", "claude:main", "--resume", "x")[0], ["--resume", "x"])  # it keeps its own model
+        self.assertEqual(self.opened("run")[0], [])
+        self.assertEqual(self.opened("run", "--", "fix this")[0], ["fix this"])
+
+    def test_a_claude_account_not_in_use_runs_apart_with_the_same_settings(self):
+        self.csw("router", "on")
+        _, environment = self.opened("run", "work")
+        directory = Path(environment["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(directory, csw.ROOT / "accounts/claude/work")
+        self.assertEqual(csw.read_json(directory / "settings.json"), {**self.live, "model": "sonnet"})
+        self.assertEqual((self.login(), self.login(directory)), ("main-refresh", "work-refresh"))
+
+    def test_without_the_router_claude_talks_to_anthropic(self):
+        self.assertNotIn("ANTHROPIC_BASE_URL", self.opened("run", "claude:main")[1])
+        self.assertEqual(csw.router_key(), "")
+
+    def test_claude_subcommands_need_no_model_router_or_proxy(self):
+        with patch.object(csw, "check_proxy", side_effect=AssertionError), patch.object(csw, "ensure_router", side_effect=AssertionError):
+            self.assertEqual(self.opened("run", "codex", "--", "mcp", "list")[0], ["mcp", "list"])
+
+    def test_the_wrapper_of_older_versions_still_opens_claude(self):
+        self.assertEqual(self.opened("launch", "--", "--chrome")[0], ["--chrome"])
+
+    def test_the_exit_status_and_output_of_claude_are_passed_on(self):
+        with tempfile.TemporaryFile() as output:
+            self.assertEqual(csw.run_child([sys.executable, "-c", "print('hi'); raise SystemExit(3)"], dict(os.environ), output), 3)
+            output.seek(0)
+            self.assertEqual(output.read().strip(), b"hi")
+
+
+class DelegateTest(Accounts):
+    def delegate(self, *args, answer=None, status=0, stdin=""):
+        def run(command, environment, stdout):
+            stdout.write(json.dumps(answer).encode() if answer else b"")
+            self.command = command
+            return status
+        with patch.object(csw, "run_child", side_effect=run):
+            return self.csw("delegate", *args, stdin=stdin)
+
+    def test_an_executor_only_edits_files_and_knows_nothing_else(self):
+        status, text = self.delegate("deepseek", "--model", "deepseek-flash", "change", "this", answer={
+            "result": "Hecho.\nOK: calc.py", "num_turns": 2, "modelUsage": {"deepseek-flash": {"inputTokens": 7, "outputTokens": 5}}})
+        self.assertEqual(status, 0)
+        self.assertIn("[deepseek-flash · 2 turnos · 7 tokens leídos, 0 de caché, 5 escritos]", text)
+        option = lambda name: self.command[self.command.index(name) + 1]
+        self.assertIn("--bare", self.command)
+        self.assertEqual((option("-p"), option("--model")), ("change this", "deepseek-flash[1m]"))
+        self.assertEqual((option("--tools"), option("--permission-mode")), ("Read,Edit,Write,Grep,Glob", "acceptEdits"))
+
+    def test_a_subscription_reads_the_task_from_standard_input_without_bare(self):
+        self.delegate("claude:main", stdin="a long task\n", answer={"result": "OK: x"})
+        self.assertNotIn("--bare", self.command)
+        self.assertEqual(self.command[self.command.index("-p") + 1], "a long task\n")
+        for args in ((), ("claude:main",)):
+            with self.assertRaises(ValueError):
+                self.delegate(*args, stdin="  ")
+
+    def test_the_exit_status_tells_the_orchestrator_what_happened(self):
+        for expected, answer in ((0, {"result": "OK: x"}), (1, {"result": "FAIL: falta el tipo"}), (1, None),
+                                 (1, {"result": "OK: x", "permission_denials": [{"tool_name": "Edit"}]}),
+                                 (3, {"result": "You've hit your weekly limit · resets 4pm", "is_error": True})):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.delegate("deepseek", "x", answer=answer)[0], expected)
+
+
+class OrchestrateTest(Accounts):
+    def setUp(self):
+        super().setUp()
+        self.home = csw.ROOT / "home"
+        self.home.mkdir()
+        (csw.ROOT / "skills/orquestar").mkdir(parents=True)
+        self.enterContext(patch.object(csw.Path, "home", return_value=self.home))
+        self.enterContext(patch.object(csw.shutil, "which", return_value="codex"))
+        self.child = self.enterContext(patch.object(csw, "run_child", return_value=0))
+        self.programs.return_value.stdout = "codex-cli 0.177.4\n"
+
+    def orchestrate(self, *args, answer):
+        with patch("builtins.input", return_value=answer):
+            self.csw("orchestrate", *args)
+        return self.child.call_args.args[0] if self.child.called else None
+
+    def test_codex_directs_in_persistent_mode_with_the_accounts_its_owner_names(self):
+        self.assertIsNone(self.orchestrate("una web", answer=""))  # nobody authorized: nothing starts
+        command = self.orchestrate("una", "web", answer="4")
+        self.assertTrue(command[-1].startswith("$orquestar una web Autorizo expresamente"))
+        self.assertIn("a ninguna otra: deepseek:main (DeepSeek, modelo deepseek-v4-pro[1m]).", command[-1])
+        for option in ("model_reasoning_effort=persistent", "daybreak=false", "--approve-for-me"):
+            self.assertIn(option, command)
+        self.assertNotIn("bypass", " ".join(command))
+        self.assertTrue((self.home / ".agents/skills/orquestar").is_dir())
+        self.assertEqual(self.orchestrate("--continue", answer="t")[1:3], ["resume", "--last"])
+        with self.assertRaisesRegex(ValueError, "Número de cuenta"):
+            self.orchestrate("x", answer="9")
+
+    def test_it_does_not_start_where_it_would_do_harm_or_pretend(self):
+        with patch.object(csw.Path, "cwd", return_value=self.home), self.assertRaisesRegex(ValueError, "carpeta del proyecto"):
+            self.orchestrate("x", answer="t")
+        self.programs.return_value.stdout = "codex-cli 0.172.0\n"  # it would work at medium effort without saying so
+        with self.assertRaisesRegex(ValueError, "codex update"):
+            self.orchestrate("x", answer="t")
+        with patch.object(csw.shutil, "which", return_value=None), self.assertRaisesRegex(ValueError, "Codex CLI"):
+            self.orchestrate("x", answer="t")
+        self.child.assert_not_called()
+
+
+class StatusLineTest(Accounts):
+    def test_it_names_the_account_that_answers(self):
+        line = lambda model, **extra: self.csw("statusline", stdin=json.dumps({"model": {"id": model}, **extra}))[1].strip()
+        self.assertEqual(line("deepseek-flash[1m]", context_window={"context_window_size": 1_000_000}), "deepseek:main · deepseek-flash · 1M")
+        self.assertEqual(line("claude-opus-5-5"), "claude · claude-opus-5-5")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows has no systemd: csw keeps the services itself")
+class WindowsServiceTest(unittest.TestCase):
+    UNIT, KEY = "csw-router.service", r"Software\csw-test-run"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="csw-svc-", ignore_cleanup_errors=True)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        shutil.copy(Path(CSW_PATH).parent / "modules/portable.py", self.root)
+        (self.root / "router.py").write_text("import time; time.sleep(60)")  # not the real one
+        spec = importlib.util.spec_from_file_location("portable_copy", self.root / "portable.py")
+        self.portable = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.portable)
+        self.portable.RUN_KEY = self.KEY  # never this machine's real logon entries
+        self.addCleanup(self.delete_key)
+        self.addCleanup(self.service, "stop")
+
+    def delete_key(self):
         import winreg
-        try:
-            winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\csw-test-run").Close()
-            return True
-        except FileNotFoundError:
-            return False
+        with contextlib.suppress(FileNotFoundError):
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, self.KEY)
 
-    def test_enable_registers_a_windowless_logon_start_and_disable_removes_it(self):
-        import shlex, winreg
-        portable = csw.portable_module()
-        with tempfile.TemporaryDirectory(prefix="csw-svc-") as folder:
-            unit, root = "csw-deepseek-compat.service", Path(folder)
-            run = lambda *a, **k: portable.systemctl(list(a), root, root / "proxy", **k)
-            self.assertEqual(run("is-enabled", unit).returncode, 1)
-            run("enable", unit, check=True)
-            self.addCleanup(run, "disable", "--now", unit)
-            self.assertEqual(run("is-enabled", unit).returncode, 0)
-            self.assertEqual(run("is-active", unit).returncode, 3)  # enable alone does not start
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\csw-test-run") as key:
-                command, _ = winreg.QueryValueEx(key, "csw " + unit)
-            argv = shlex.split(command, posix=False)
-            self.assertTrue(argv[0].strip('"').lower().endswith("pythonw.exe"), argv[0])
-            # What Windows runs at logon starts the unit.
-            subprocess_args = [sys.executable] + [a.strip('"') for a in argv[1:]]
-            self.assertEqual(csw.subprocess.run(subprocess_args, timeout=30).returncode, 0)
-            self.assertEqual(run("is-active", unit).returncode, 0)
-            run("disable", "--now", unit, check=True)
-            self.assertEqual(run("is-enabled", unit).returncode, 1)
-            self.assertEqual(run("is-active", unit).returncode, 3)
+    def service(self, *args):
+        self.portable.systemctl([*args, self.UNIT], self.root, self.root / "proxy")
+        return self.portable._alive(self.root / "services" / (self.UNIT + ".pid"))
 
-    def test_start_status_stop_tracks_a_real_detached_process(self):
-        portable = csw.portable_module()
-        with tempfile.TemporaryDirectory(prefix="csw-svc-") as folder:
-            unit, root = "csw-deepseek-compat.service", Path(folder)
-            run = lambda *a, **k: portable.systemctl(list(a), root, root / "proxy", **k)
-            self.assertEqual(run("is-active", unit).returncode, 3)
-            run("start", unit, check=True)
-            self.addCleanup(run, "stop", unit)
-            self.assertEqual(run("is-active", unit).returncode, 0)
-            pid = (root / "services" / (unit + ".pid")).read_text().split()[0]
-            run("start", unit, check=True)  # already running: no second process
-            self.assertEqual((root / "services" / (unit + ".pid")).read_text().split()[0], pid)
-            run("disable", "--now", unit, check=True)
-            self.assertEqual(run("is-active", unit).returncode, 3)
-            self.assertIsNone(portable.process_start(pid))
+    def test_start_runs_one_process_and_stop_ends_it(self):
+        pid = self.service("start")
+        self.assertTrue(pid)
+        self.assertEqual(self.service("start"), pid)
+        self.assertIsNone(self.service("stop"))
+        self.assertIsNone(self.portable.process_start(pid))
+        with self.assertRaisesRegex(ValueError, "desconocido"):
+            self.portable.systemctl(["start", "other.service"], self.root, self.root)
+
+    def test_enable_starts_it_at_logon_without_a_window(self):
+        import winreg
+        self.assertIsNone(self.service("enable"))
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.KEY) as key:
+            command = winreg.QueryValueEx(key, "csw " + self.UNIT)[0]
+        self.assertRegex(command, r'(?i)^"?[^"]*pythonw\.exe"? ')
+        subprocess.run(command, timeout=30, check=True)  # what Windows does at logon
+        self.assertTrue(self.service("enable"))
+        self.assertIsNone(self.service("disable", "--now"))
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.KEY) as key, self.assertRaises(FileNotFoundError):
+            winreg.QueryValueEx(key, "csw " + self.UNIT)
 
 
 if __name__ == "__main__":

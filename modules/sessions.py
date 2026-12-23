@@ -12,6 +12,7 @@ import unicodedata
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portable  # noqa: E402
 
+SESSION = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CHUNK = 65536  # Claude keeps appending titles and the last prompt, so a transcript's tail names it
 
 
@@ -26,7 +27,7 @@ def _records(data):
 
 
 def describe(path):
-    """Title, model and last folder of a transcript; None for headless runs and empty files."""
+    """A transcript as a row of csw sessions; None for headless runs and empty files."""
     info = {}
     with path.open("rb") as stream:
         stream.seek(max(0, path.stat().st_size - CHUNK))
@@ -34,16 +35,25 @@ def describe(path):
             for key in ("entrypoint", "cwd", "aiTitle", "customTitle", "agentName", "lastPrompt"):
                 if isinstance(record.get(key), str):
                     info[key] = record[key]
-            message = record.get("message")
-            model = message.get("model") if isinstance(message, dict) else None
-            if isinstance(model, str) and model != "<synthetic>":
-                info["model"] = model
     title = info.get("customTitle") or info.get("agentName") or info.get("aiTitle") or info.get("lastPrompt")
     if info.get("entrypoint") == "sdk-cli" or not (title or info.get("entrypoint")):
         return None
     title = title or "(sin título)"
-    return {"id": path.stem, "path": path, "title": " ".join(title.split()), "model": info.get("model"),
-            "cwd": info.get("cwd"), "used": path.stat().st_mtime}
+    return {"id": path.stem, "path": path, "title": " ".join(title.split()), "cwd": info.get("cwd"), "used": path.stat().st_mtime}
+
+
+def last_model(path):
+    """The model that last answered in a session. Claude also saves its requests, so it may be far from the end."""
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        for tail in (CHUNK, 64 * CHUNK, 1024 * CHUNK):  # some transcripts take gigabytes
+            stream.seek(max(0, size - tail))
+            for record in reversed(list(_records(stream.read()))):
+                message = record.get("message")
+                if record.get("type") == "assistant" and not record.get("isSidechain") and isinstance(message, dict):
+                    if isinstance(message.get("model"), str) and message["model"] != "<synthetic>":
+                        return message["model"]
+    return None
 
 
 def folder(row):
@@ -80,7 +90,7 @@ def sessions(api):
     running = live(api)
     for store in stores(api):
         for path in (store / "projects").glob("*/*.jsonl"):
-            if not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", path.stem):
+            if not SESSION.fullmatch(path.stem):
                 continue  # Claude's own leftovers, such as <id>.orphaned-…
             try:
                 row = describe(path)
@@ -151,25 +161,24 @@ def adopt(api, row, store):
         shutil.copytree(extras, target.with_suffix(""), dirs_exist_ok=True)
 
 
-def open_with(api, row, path, extra):
-    """Resume a session on a given account, whatever is selected and whichever it last ran on.
+def model_for(api, args, account):
+    """The model for a command line that resumes a session, on an account or, without one, on any.
 
-    From the session list Claude Code refuses this ("No LLM gateway"): a background session is
-    tied to the provider of the settings it was created with.
+    None leaves it to Claude Code, which goes back to the last one used: right while the account has it.
     """
-    label = api.profile_label(path)
-    print(f"Abriendo «{row['title']}» en {Path.cwd()} con {label}")
-    if not any(arg == "--model" or arg.startswith("--model=") for arg in extra):
-        target = api.selected_data(path)
-        api.configure_model_picker(target, path)
-        offered = api.shared_module().catalog(target)
-        allowed = lambda model: api.hot_module().model_allowed(api, model, target, offered)
-        default = api.effective_model(target)
-        model = next((m for m in (row["model"], default) if m and allowed(m)), offered[0]["model"] if offered else default)
-        if model != row["model"]:
-            print(f"Usaba {row['model']}; sigue con {model}." if row["model"] else f"Modelo: {model}.")
-        extra = ["--model", model, *extra]
-    return api.run_claude([label, "--", "--resume", row["id"], *extra])
+    identifier = next((args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ("--resume", "-r")), "")
+    paths = [path for store in stores(api) for path in (store / "projects").glob(f"*/{identifier}.jsonl")] if SESSION.fullmatch(identifier) else []
+    last = last_model(paths[0]) if paths else None
+    if account and api.provider(account) != "Claude":
+        found = api.find_model(last, account)
+        model = api.model_id(found[1]) if found else api.starting_model(account)
+    elif not last or last.startswith("claude-") or not account and api.router_key() and api.find_model(last):
+        return None
+    else:
+        model = api.starting_model(account or api.claude_login())
+    if last and last != api.bare_model(model):
+        print(f"La sesión usaba {last}; sigue con {model}.", file=sys.stderr)
+    return model
 
 
 def open_session(api, args):
@@ -193,7 +202,7 @@ def open_session(api, args):
                          "Usa esa ventana, o añade --fork-session para abrir una copia")
     if record and record.get("kind") != "interactive" and "--fork-session" not in extra:
         short = str(record.get("jobId") or row["id"][:8])
-        environment = api.launch_environment()
+        environment = api.claude_environment(api.claude_login())
         if record["store"] != api.ROOT:
             environment["CLAUDE_CONFIG_DIR"] = str(record["store"])
         if account and not stop:
@@ -202,20 +211,14 @@ def open_session(api, args):
         if not stop:
             print(f"«{row['title']}» sigue en segundo plano: me conecto a ella. "
                   f"Si no termina de abrir: csw open {row['id'][:8]} --stop")
-            return api.exec_claude(api.CLAUDE_BIN, [api.CLAUDE_BIN, "attach", short], environment)
+            return api.run_child([api.CLAUDE_BIN, "attach", short], environment)
         if subprocess.call([api.CLAUDE_BIN, "stop", short], env=environment):
             raise ValueError("No se pudo parar la sesión en segundo plano; no se abre para no duplicarla")
     home = folder(row)
-    adopt(api, row, api.claude_store(account) if account else api.ROOT)
+    adopt(api, row, api.claude_store(account) if account and api.provider(account) == "Claude" else api.ROOT)
     os.chdir(home)
-    if account:
-        return open_with(api, row, account, extra)
-    settings = api.read_json(api.LIVE)
-    known = api.hot_module().model_allowed(api, row["model"], settings, api.shared_module().catalog(settings))
-    print(f"Abriendo «{row['title']}» en {home}")
-    if row["model"] and not known:
-        print(f"Usaba {row['model']}; sigue con {api.effective_model(settings)}, de la cuenta seleccionada.")
-    return api.launch_claude(["--resume", row["id"], *extra], keep_model=known or not row["model"])
+    print(f"Abriendo «{row['title']}» en {home}" + (f" con {api.profile_label(account)}" if account else ""))
+    return api.run_claude([*([api.profile_label(account)] if account else []), "--", "--resume", row["id"], *extra])
 
 
 def main(api, args):

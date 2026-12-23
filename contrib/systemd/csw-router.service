@@ -3,6 +3,7 @@ Description=csw router: every model of every account in Claude Code
 
 [Service]
 ExecStart=/usr/bin/env python3 %h/.local/share/csw/router.py
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 
 [Install]

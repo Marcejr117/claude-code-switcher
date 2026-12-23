@@ -26,9 +26,11 @@ if [ ! -f "$here/csw" ]; then
     here="$(find "$temp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 fi
 
-install -Dm 755 "$here/csw" "$bin_dir/csw"
+# The modules first: csw loads them as it runs, and sessions already open may call it right now.
 install -d "$data_dir"
 install -m 644 "$here/modules"/*.py "$data_dir/"
+install -Dm 755 "$here/csw" "$bin_dir/csw"
+rm -f "$data_dir"/{hot,shared,deepseek_compat}.py  # left by earlier versions
 install -Dm 644 "$here/contrib/systemd/csw-router.service" "${HOME}/.config/systemd/user/csw-router.service"
 command -v systemctl >/dev/null && systemctl --user daemon-reload || true
 # Skills that ship with csw (e.g. /delegar); other skills in that folder are left alone.
@@ -56,8 +58,7 @@ fi
 "$bin_dir/csw" init
 
 echo
-echo "Listo. Lo básico:"
-echo "  csw list                     tus cuentas, numeradas"
-echo "  csw 2                        cambiar a la cuenta 2"
-echo "  csw add <proveedor> <nombre> añadir una cuenta (claude, codex, deepseek, glm, orcarouter)"
-echo "  csw help                     el resto"
+echo "Listo. Abre Claude Code como siempre (claude); con /model eliges el modelo de cualquiera de tus cuentas."
+echo "  csw add <proveedor> <nombre>  añadir una cuenta: claude, codex, deepseek, glm, orcarouter o cursor"
+echo "  csw                           tus cuentas y un menú"
+echo "  csw help                      todas las órdenes"
