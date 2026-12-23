@@ -833,6 +833,11 @@ class StatusLineTest(Accounts):
             self.assertEqual(process.communicate('{"model": {"id": "señal"}}'.encode())[0].decode().strip(), "claude · señal")
 
 
+class InstallerTest(unittest.TestCase):
+    def test_windows_powershell_can_read_it(self):
+        self.assertTrue((Path(__file__).parent.parent / "install.ps1").read_bytes().isascii())  # it takes a script without a BOM for ANSI
+
+
 @unittest.skipUnless(os.name == "nt", "Windows has no systemd: csw keeps the services itself")
 class WindowsServiceTest(unittest.TestCase):
     UNIT, KEY = "csw-router.service", rf"Software\csw-test-run-{os.getpid()}"

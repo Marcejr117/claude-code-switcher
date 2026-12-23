@@ -2,6 +2,7 @@
 #   Without cloning:  irm https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.ps1 | iex
 #   With the proxy:   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Marcejr117/claude-code-switcher/main/install.ps1))) -WithProxy
 #   From a clone:     .\install.ps1 [-WithProxy]
+# Only ASCII here: Windows PowerShell misreads the accents of a script without a BOM, and with one irm | iex fails.
 # -WithProxy also installs the official claude-code-proxy build (needed for Codex and Cursor accounts).
 param([switch]$WithProxy, [string]$Ref = 'main')
 & {  # a scope of its own: with iex, what it sets would stay in the user's terminal
@@ -21,9 +22,9 @@ foreach ($candidate in @(@('py', '-3'), @('python'))) {
     }
 }
 $ErrorActionPreference = 'Stop'
-if (-not $python) { throw 'csw necesita Python 3.11 o posterior. Instálalo con: winget install Python.Python.3.12' }
+if (-not $python) { throw 'csw necesita Python 3.11 o posterior. Para instalarlo: winget install Python.Python.3.12' }
 if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
-    Write-Warning 'No encuentro Claude Code. Instálalo antes de usar csw: https://claude.com/claude-code'
+    Write-Warning 'No encuentro Claude Code, y csw lo necesita: https://claude.com/claude-code'
 }
 
 # .NET unzips and hashes: Windows PowerShell started from PowerShell 7 cannot use Expand-Archive nor Get-FileHash.
@@ -57,7 +58,7 @@ try {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($userPath -split ';') -notcontains $binDir) {
         [Environment]::SetEnvironmentVariable('Path', "$binDir;$userPath", 'User')
-        Write-Host "Añadido $binDir al PATH: abre una terminal nueva para usar csw."
+        Write-Host "$binDir queda en el PATH: abre una terminal nueva para usar csw."
     }
     $env:Path = "$binDir;$env:Path"
 
@@ -91,7 +92,7 @@ try {
 
 Write-Host ''
 Write-Host 'Listo. Abre Claude Code como siempre (claude); con /model eliges el modelo de cualquiera de tus cuentas.'
-Write-Host '  csw add <proveedor> <nombre>  añadir una cuenta: claude, codex, deepseek, glm, orcarouter o cursor'
-Write-Host '  csw                           tus cuentas y un menú'
-Write-Host '  csw help                      todas las órdenes'
+Write-Host '  csw add <proveedor> <nombre>  otra cuenta: claude, codex, deepseek, glm, orcarouter o cursor'
+Write-Host '  csw                           tus cuentas y lo que puedes hacer con ellas'
+Write-Host '  csw help                      la ayuda completa'
 }
