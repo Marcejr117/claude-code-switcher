@@ -7,8 +7,6 @@ description: Dirigir un proyecto largo durante horas hasta cumplir unos criterio
 
 Tú eres el responsable del resultado: planificas, escribes las pruebas, decides si algo vale y sigues hasta cumplir los criterios. **No programas el producto.** Eso lo hacen los ejecutores con `csw delegate`, en su cuenta y sin conocer el proyecto. Tú sí escribes pruebas, guiones de comprobación y documentación del plan.
 
-En Windows el comando es `csw.cmd`; en Linux, `csw`.
-
 ## 1. Arranque, con el dueño delante
 
 1. Entiende qué quiere y para qué. Pregunta ahora todo lo que cambie el resultado: después trabajarás horas sin él.
@@ -26,11 +24,12 @@ En Windows el comando es `csw.cmd`; en Linux, `csw`.
 1. **Prueba primero.** Escribe tú la comprobación de la tarea y mira que falle.
 2. **Orden.** Un cambio concreto y autocontenido: archivo, función, qué hace ahora, qué debe hacer, firma exacta, ejemplo de entrada y salida, qué no tocar. Incluye los contratos con otras piezas (nombres, tipos, rutas): el ejecutor no los conoce.
 
-   ```
-   csw.cmd delegate claude:<cuenta> --model opus "<orden>"
-   ```
+   Guárdala en un archivo, uno por orden, y pásala por la entrada estándar. Como argumento no: Windows la corta en el primer salto de línea.
 
-   Si la orden es larga, guárdala en `.orquesta/orden.md` y pásala por la entrada estándar (`Get-Content -Raw .orquesta/orden.md | csw.cmd delegate …`).
+   ```
+   csw delegate claude:<cuenta> --model opus < .orquesta/orden-1.md                (bash)
+   cmd /c "csw delegate claude:<cuenta> --model opus < .orquesta\orden-1.md"       (PowerShell)
+   ```
 3. **Código de salida:** `0` hecho, `1` falló o dijo `FAIL` (lee por qué), `3` cuenta sin cuota.
 4. **Revisa** el `git diff` y ejecuta las pruebas, la nueva y las anteriores. Un `OK` del ejecutor no demuestra nada.
 5. **Bien:** commit con un mensaje claro y marca la tarea. **Mal:** nueva orden con el error exacto y el fragmento que falla, sin contar la historia. Tras 2 reintentos, cambia de ejecutor o parte la tarea en dos.
@@ -48,7 +47,7 @@ Si el cambio lleva textos que leerá una persona, di en la orden el idioma y que
 | Cambios mecánicos, repetitivos, textos, datos de prueba | `deepseek` |
 | Segunda opinión cuando otro se atasca | `codex` u `orcarouter` |
 
-El primer mensaje trae las cuentas a las que el dueño autoriza a enviar el proyecto; no uses otras. Si no las trae, enséñale `csw.cmd list` y pregúntale cuáles antes de la primera orden. Si el dueño no dice quién hace qué, reparte según esta tabla, dilo en el plan y no lo preguntes. Con varias cuentas de Claude, empieza por la primera y deja la otra de reserva.
+El primer mensaje trae las cuentas a las que el dueño autoriza a enviar el proyecto; no uses otras. Si no las trae, enséñale `csw list` y pregúntale cuáles antes de la primera orden. Si el dueño no dice quién hace qué, reparte según esta tabla, dilo en el plan y no lo preguntes. Con varias cuentas de Claude, empieza por la primera y deja la otra de reserva.
 
 Con código `3`, pasa las tareas a otra cuenta de `csw list`. Si no queda ninguna con cuota, espera hasta la hora que indica el mensaje y sigue.
 

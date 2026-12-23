@@ -824,6 +824,11 @@ class StatusLineTest(Accounts):
         self.assertEqual(line("deepseek-flash[1m]", context_window={"context_window_size": 1_000_000}), "deepseek:main · deepseek-flash · 1M")
         self.assertEqual(line("claude-opus-5-5"), "claude · claude-opus-5-5")
 
+    def test_accents_survive_the_pipes(self):
+        with subprocess.Popen([sys.executable, CSW_PATH, "statusline"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env={**os.environ, "CSW_CONFIG_DIR": str(csw.ROOT)}) as process:
+            self.assertEqual(process.communicate('{"model": {"id": "señal"}}'.encode())[0].decode().strip(), "claude · señal")
+
 
 @unittest.skipUnless(os.name == "nt", "Windows has no systemd: csw keeps the services itself")
 class WindowsServiceTest(unittest.TestCase):

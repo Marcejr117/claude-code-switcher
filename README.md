@@ -134,7 +134,8 @@ orders, gives each to another account and reviews the result. The expensive part
 
 Underneath is `csw delegate <account> [task]`: a new Claude Code session with no history, memory or hooks,
 which may only read and edit files and ends with `OK: …` or `FAIL: …`. It exits with 0 when done, 1 when
-the change failed and 3 when the account has no quota left.
+the change failed and 3 when the account has no quota left. Send a task of several lines through standard
+input: on Windows the command line cuts an argument at its first line break.
 
 **For hours.** `csw orchestrate <what you want>`, inside the project's folder, opens Codex CLI with
 GPT-6.3 Astra in persistent mode. It plans, writes the tests and judges; the accounts you name write the

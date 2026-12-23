@@ -28,10 +28,10 @@ import types
 import urllib.request
 
 if os.name == "nt":
-    # Pipes and hook output default to the ANSI code page; csw prints arrows and accents.
-    for _stream in (sys.stdout, sys.stderr):
+    # Pipes default to the ANSI code page, and what goes through csw has accents: orders, hooks, messages.
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
         if _stream and (_stream.encoding or "").lower() != "utf-8":
-            _stream.reconfigure(encoding="utf-8")
+            _stream.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(os.environ.get("CSW_CONFIG_DIR", Path.home() / ".claude"))
 LIVE = ROOT / "settings.json"
